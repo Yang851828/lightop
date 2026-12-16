@@ -9,6 +9,7 @@
 #include <hip/hip_runtime.h>
 
 #include <limits>
+#include <type_traits>
 
 namespace lightop::communication {
 namespace {
@@ -65,6 +66,36 @@ __global__ void ipc_all_gather_pull_kernel(const int64_t* peers, uint32_t* outpu
             }
         } else {
             reinterpret_cast<T*>(output)[index] = value;
+        }
+    }
+}
+
+// One grid copies a complete operand and its per-row FP32 scales. Keep
+// separate dense tensors at the GEMM boundary and pack only in IPC storage.
+template <typename T, bool pull>
+__global__ void ipc_pair_kernel(const int64_t* peers, T* values, uint32_t* scales,
+                                int64_t count, int64_t rows, int rank, int ranks) {
+    const int peer = pull ? (blockIdx.x + rank) & (ranks - 1) : rank;
+    const int part = pull ? peer : 0;
+    auto* base = reinterpret_cast<T*>(peers[peer]);
+    if (blockIdx.y == 0) {
+        auto* packed = reinterpret_cast<uint32_t*>(base + count);
+        for (int64_t i = threadIdx.x; i < rows; i += blockDim.x) {
+            if constexpr (pull) {
+                scales[part * rows + i] = packed[i];
+            } else {
+                packed[i] = scales[i];
+            }
+        }
+        return;
+    }
+    constexpr int tile = 8192 / sizeof(T);
+    const int64_t begin = int64_t(blockIdx.y - 1) * tile;
+    for (int64_t i = begin + threadIdx.x; i < count && i < begin + tile; i += blockDim.x) {
+        if constexpr (pull) {
+            values[part * count + i] = base[i];
+        } else {
+            base[i] = values[i];
         }
     }
 }
@@ -144,6 +175,46 @@ void ipc_all_gather_pull(const at::Tensor& peers, const at::Tensor& output, int6
     } else {
         ipc_all_gather_pull_kernel<uint32_t, false><<<grid, kThreads, 0, stream.stream()>>>(
             sources, target, slot_words, words, row_words, local_rank, ranks, block);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void ipc_copy_quantized(const at::Tensor& peers, const at::Tensor& values,
+                        const at::Tensor& scales, int64_t rank, bool pull) {
+    const auto ranks = peers.numel();
+    TORCH_CHECK(peers.is_cuda() && peers.scalar_type() == at::kLong && peers.dim() == 1 &&
+                    peers.is_contiguous() && (ranks == 2 || ranks == 4 || ranks == 8) &&
+                    rank >= 0 && rank < ranks, "Invalid IPC peers");
+    TORCH_CHECK(values.device() == peers.device() && scales.device() == peers.device() &&
+                    values.is_contiguous() && scales.is_contiguous() &&
+                    values.scalar_type() == at::kChar && scales.scalar_type() == at::kFloat &&
+                    values.dim() == 2 && values.size(1) > 0 && values.size(1) % 4 == 0 &&
+                    values.size(0) > 0 && values.size(0) == scales.numel() &&
+                    (!pull || values.size(0) % ranks == 0), "Invalid IPC quantized rows");
+    const auto rows = values.size(0) / (pull ? ranks : 1);
+    const auto bytes = rows * values.size(1);
+    const auto tiles = num_tiles(bytes, 8192);
+    TORCH_CHECK(tiles < 65535, "IPC quantized operand exceeds the grid limit");
+    const c10::cuda::CUDAGuard guard(values.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(values.get_device());
+    const dim3 grid(pull ? ranks : 1, tiles + 1);
+    auto launch = [&](auto* data) {
+        using T = std::remove_pointer_t<decltype(data)>;
+        auto* scales_ptr = reinterpret_cast<uint32_t*>(scales.data_ptr<float>());
+        const auto* ptrs = peers.data_ptr<int64_t>();
+        if (pull) {
+            ipc_pair_kernel<T, true><<<grid, kThreads, 0, stream.stream()>>>(
+                ptrs, data, scales_ptr, bytes / sizeof(T), rows, rank, ranks);
+        } else {
+            ipc_pair_kernel<T, false><<<grid, kThreads, 0, stream.stream()>>>(
+                ptrs, data, scales_ptr, bytes / sizeof(T), rows, rank, ranks);
+        }
+    };
+    auto* data = values.data_ptr<int8_t>();
+    if (aligned4(data) && bytes % sizeof(Words4) == 0) {
+        launch(reinterpret_cast<Words4*>(data));
+    } else {
+        launch(data);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

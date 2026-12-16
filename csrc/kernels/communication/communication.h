@@ -18,6 +18,8 @@ void ipc_all_gather_stage(const at::Tensor& input, int64_t local_address, int64_
 void ipc_all_gather_pull(const at::Tensor& peers, const at::Tensor& output, int64_t slot_words,
                          int64_t words, int64_t block, int64_t local_rank, int64_t row_words,
                          bool expand_bf16);
+void ipc_copy_quantized(const at::Tensor& peers, const at::Tensor& values,
+                        const at::Tensor& scales, int64_t rank, bool pull);
 void ipc_copy_local(int64_t local_address, const at::Tensor& output);
 
 void moe_int8_combine_send(const at::Tensor& peers, const at::Tensor& inverse,

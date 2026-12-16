@@ -228,6 +228,35 @@ class IpcPeerBuffer:
         self.finish()
         return output
 
+    def all_gather_quantized(self, values: torch.Tensor, scales: torch.Tensor):
+        """Gather symmetric INT8 rows and exact FP32 scales in one publication."""
+        ranks = self.group.size()
+        if (
+            self.double_buffer
+            or values.device != self.device
+            or scales.device != self.device
+            or values.dtype != torch.int8
+            or scales.dtype != torch.float32
+            or values.ndim != 2
+            or not values.numel()
+            or values.size(1) % 4
+            or scales.numel() != values.size(0)
+            or values.nbytes + scales.nbytes > self.size
+        ):
+            raise ValueError("Invalid single-slot IPC INT8 operand or FP32 scales")
+        rows, width = values.shape
+        gathered = values.new_empty((ranks * rows, width))
+        factors = scales.new_empty((ranks * rows, 1))
+        self.start()
+        op.ipc_copy_quantized(
+            self.peers, values.contiguous(), scales.contiguous(), self.rank, False
+        )
+        self.barrier()
+        op.ipc_copy_quantized(self.peers, gathered, factors, self.rank, True)
+        self.barrier()
+        self.finish()
+        return gathered, factors
+
 
 class _HipIpcHandle(ctypes.Structure):
     _fields_ = [("opaque", ctypes.c_char * 64)]

@@ -17,8 +17,15 @@ namespace {
 constexpr int kThreads = 256;
 using Words4 = uint32_t __attribute__((ext_vector_type(4)));
 
-template <typename T, bool non_temporal>
-__global__ void ipc_copy_kernel(const T* source, T* output, int64_t count, int tile) {
+template <typename T, bool non_temporal, bool indirect = false>
+__global__ void ipc_copy_kernel(const T* source, std::conditional_t<indirect, const int64_t, T>* dst,
+                                int64_t count, int tile) {
+    T* output;
+    if constexpr (indirect) {
+        output = reinterpret_cast<T*>(*dst);
+    } else {
+        output = dst;
+    }
     const int64_t begin = static_cast<int64_t>(blockIdx.x) * tile;
     const int64_t end = count < begin + tile ? count : begin + tile;
     for (int64_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
@@ -135,6 +142,30 @@ void ipc_all_gather_stage(const at::Tensor& input, int64_t local_address, int64_
     } else {
         ipc_copy_kernel<uint32_t, false>
             <<<tiles, kThreads, 0, stream.stream()>>>(source, target, count, block);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void ipc_stage_indirect(const at::Tensor& input, const at::Tensor& destination, int64_t block) {
+    check_words(input);
+    TORCH_CHECK(destination.device() == input.device() && destination.numel() == 1 &&
+                    destination.scalar_type() == at::kLong,
+                "IPC stage needs one device pointer");
+    const auto count = input.numel();
+    const auto tiles = num_tiles(count, block);
+    const c10::cuda::CUDAGuard guard(input.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+    const auto* source = input.data_ptr<int32_t>();
+    auto* target = destination.data_ptr<int64_t>();
+    // Both payload slots are 16-byte aligned by IpcPeerBuffer.
+    if (aligned4(source) && count % 4 == 0 && block % 4 == 0) {
+        ipc_copy_kernel<Words4, false, true><<<tiles, kThreads, 0, stream.stream()>>>(
+            reinterpret_cast<const Words4*>(source), target,
+            count / 4, block / 4);
+    } else {
+        ipc_copy_kernel<uint32_t, false, true><<<tiles, kThreads, 0, stream.stream()>>>(
+            reinterpret_cast<const uint32_t*>(source), target,
+            count, block);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

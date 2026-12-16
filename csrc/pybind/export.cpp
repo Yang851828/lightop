@@ -2577,6 +2577,10 @@ m.def("hcu_alloc_extend_kernel", &at::native::lightop_hcu_alloc_extend_kernel,
        py::arg("bs"),
        py::arg("page_size"));
 m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vscale_kv_store, "mimo_v2_split_rope_vscale_kv_store");            
+  m.def("ipc_rotate_barrier", &lightop::communication::ipc_rotate_barrier,
+        py::arg("peers"), py::arg("local_address"), py::arg("rank"), py::arg("slots"));
+  m.def("ipc_stage_indirect", &lightop::communication::ipc_stage_indirect,
+        py::arg("input"), py::arg("destination"), py::arg("block"));
   m.def("ipc_all_gather_stage", &lightop::communication::ipc_all_gather_stage,
         py::arg("input"), py::arg("local_address"), py::arg("slot_words"), py::arg("block"));
   m.def("ipc_all_gather_pull", &lightop::communication::ipc_all_gather_pull,

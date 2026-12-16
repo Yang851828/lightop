@@ -13,6 +13,10 @@ namespace lightop::communication {
 
 void ipc_barrier(const at::Tensor& peers, int64_t local_address, int64_t rank);
 
+void ipc_rotate_barrier(const at::Tensor& peers, int64_t local_address, int64_t rank,
+                        const at::Tensor& slots);
+void ipc_stage_indirect(const at::Tensor& input, const at::Tensor& destination, int64_t block);
+
 void ipc_all_gather_stage(const at::Tensor& input, int64_t local_address, int64_t slot_words,
                           int64_t block);
 void ipc_all_gather_pull(const at::Tensor& peers, const at::Tensor& output, int64_t slot_words,

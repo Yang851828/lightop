@@ -11,7 +11,8 @@
 namespace lightop::communication {
 namespace {
 
-__global__ void ipc_barrier_kernel(const uintptr_t* peers, uint32_t* local, int rank, int ranks) {
+__global__ void ipc_barrier_kernel(const uintptr_t* peers, uint32_t* local, int rank, int ranks,
+                                   int64_t* slots) {
     const int peer = threadIdx.x;
     const uint32_t epoch = local[ranks] + 1;
     __syncthreads();
@@ -23,15 +24,21 @@ __global__ void ipc_barrier_kernel(const uintptr_t* peers, uint32_t* local, int 
             observed = __hip_atomic_load(local + peer, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
         } while (static_cast<int32_t>(observed - epoch) < 0);
     }
+    // Swap the device addresses once per publication. The next writer uses
+    // the other slot, while this pull still sees the just-published bytes.
+    if (slots && peer < ranks) {
+        const auto published = slots[peer];
+        slots[peer] = slots[ranks + peer];
+        slots[ranks + peer] = published;
+    }
     __syncthreads();
     if (peer == 0) {
         local[ranks] = epoch;
     }
 }
 
-}  // namespace
-
-void ipc_barrier(const at::Tensor& peers, int64_t local_address, int64_t rank) {
+void launch_barrier(const at::Tensor& peers, int64_t local_address, int64_t rank,
+                    int64_t* slots) {
     const auto ranks = peers.numel();
     TORCH_CHECK(peers.is_cuda() && peers.scalar_type() == at::kLong && peers.dim() == 1 &&
                     peers.is_contiguous(),
@@ -44,8 +51,23 @@ void ipc_barrier(const at::Tensor& peers, int64_t local_address, int64_t rank) {
     hipLaunchKernelGGL(ipc_barrier_kernel, dim3(1), dim3(64), 0, stream.stream(),
                        reinterpret_cast<const uintptr_t*>(peers.data_ptr<int64_t>()),
                        reinterpret_cast<uint32_t*>(local_address), static_cast<int>(rank),
-                       static_cast<int>(ranks));
+                       static_cast<int>(ranks), slots);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+}  // namespace
+
+void ipc_barrier(const at::Tensor& peers, int64_t local_address, int64_t rank) {
+    launch_barrier(peers, local_address, rank, nullptr);
+}
+
+void ipc_rotate_barrier(const at::Tensor& peers, int64_t local_address, int64_t rank,
+                        const at::Tensor& slots) {
+    TORCH_CHECK(slots.device() == peers.device() && slots.scalar_type() == at::kLong &&
+                    slots.is_contiguous() && slots.dim() == 2 && slots.size(0) == 2 &&
+                    slots.size(1) == peers.numel(),
+                "IPC slots must contain two device address rows");
+    launch_barrier(peers, local_address, rank, slots.data_ptr<int64_t>());
 }
 
 }  // namespace lightop::communication

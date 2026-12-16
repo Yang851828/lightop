@@ -61,14 +61,19 @@ def main():
         dist.new_group(backend="gloo"), peer_sync=True,
     )
 
+    double = IpcPeerBuffer(
+        dist.group.WORLD, buffer.size, buffer.device, buffer.control_group,
+        peer_sync=True, double_buffer=True,
+    )
+
     def gather(x):
         out = x.new_empty((world * x.size(0), x.size(1)))
         dist.all_gather_into_tensor(out, x)
         return out
 
-    def ipc_gather(x):
+    def ipc_gather(x, channel=buffer):
         out = x.new_empty((world * x.size(0), x.size(1)))
-        buffer.all_gather(out.view(torch.int32), x.view(torch.int32))
+        channel.all_gather(out.view(torch.int32), x.view(torch.int32))
         return (out,)
 
     def exchange(x):
@@ -77,7 +82,7 @@ def main():
         return (parts.view(world, -1, x.size(1)).transpose(0, 1).flatten(1),)
 
     if rank == 0:
-        print("operation local_shape rccl_us ipc_us")
+        print("operation local_shape reference_us candidate_us")
     for rows in (6, 12, 24, 48):
         x = torch.zeros(rows, 7168, device="cuda", dtype=torch.bfloat16)
         q = torch.zeros_like(x, dtype=torch.int8)
@@ -89,6 +94,11 @@ def main():
             "pair", (q, scale), lambda v, s: (gather(v), gather(s)),
             buffer.all_gather_quantized,
         )
+        measure("gather_single_vs_double", (x,), ipc_gather, lambda v: ipc_gather(v, double))
+        measure("heads_single_vs_double", (heads,), lambda v: (buffer.exchange_heads(v),),
+                lambda v: (double.exchange_heads(v),))
+        measure("pair_single_vs_double", (q, scale), buffer.all_gather_quantized,
+                double.all_gather_quantized)
     dist.barrier()
     dist.destroy_process_group()
 

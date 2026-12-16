@@ -48,48 +48,83 @@ class IpcPeerBuffer:
             raise ValueError("HIP IPC requires a process group on one host")
 
         self.hip = ctypes.CDLL("libamdhip64.so")
+        # Use one export for payload and native flags. Mapping a second
+        # allocation could otherwise fail after the first was opened.
+        payload = size * (2 if self.double_buffer else 1)
+        flag_offset = (payload + 127) & ~127
+        use_flags = peer_sync and native_sync
         self.storage, self.peers = self._allocate(
-            size * (2 if self.double_buffer else 1),
+            flag_offset + 128 if use_flags else payload,
             fine_grained=(peer_sync or data_fine_grained),
         )
         self.local = self.peers[self.rank : self.rank + 1]
-        self.fence = torch.zeros(1, dtype=torch.int32, device=device)
         self.flags = None
-        if peer_sync and native_sync:
-            self.flag_storage, self.flags = self._allocate(128, fine_grained=True)
+        if use_flags:
+            self.flag_storage = ctypes.c_void_p(self.storage.value + flag_offset)
+            self.flags = self.peers + flag_offset
+        else:
+            self.fence = torch.zeros(1, dtype=torch.int32, device=device)
         self.completed = torch.cuda.Event()
         self.completed.record()
 
     def _allocate(self, size, *, fine_grained=False):
         storage = ctypes.c_void_p()
-        if fine_grained:
-            # hipDeviceMallocFinegrained supports system-scope peer atomics.
-            self._check(
-                self.hip.hipExtMallocWithFlags(
-                    ctypes.byref(storage), ctypes.c_size_t(size), ctypes.c_uint(1)
-                )
-            )
-            self._check(self.hip.hipMemset(storage, 0, ctypes.c_size_t(size)))
-            self._check(self.hip.hipDeviceSynchronize())
-        else:
-            self._check(self.hip.hipMalloc(ctypes.byref(storage), ctypes.c_size_t(size)))
         local_handle = _HipIpcHandle()
-        self._check(self.hip.hipIpcGetMemHandle(ctypes.byref(local_handle), storage))
-        handles = [None] * self.group.size()
-        dist.all_gather_object(handles, bytes(local_handle), group=self.control_group)
-        peer_ptrs = []
-        for rank, handle in enumerate(handles):
-            if rank == self.rank:
-                peer_ptrs.append(storage.value)
-            else:
-                peer = ctypes.c_void_p()
+        try:
+            if fine_grained:
+                # System-scope atomics require fine-grained memory.
                 self._check(
-                    self.hip.hipIpcOpenMemHandle(
-                        ctypes.byref(peer), _HipIpcHandle.from_buffer_copy(handle), ctypes.c_uint(1)
+                    self.hip.hipExtMallocWithFlags(
+                        ctypes.byref(storage), ctypes.c_size_t(size), ctypes.c_uint(1)
                     )
                 )
-                peer_ptrs.append(peer.value)
-        return storage, torch.tensor(peer_ptrs, dtype=torch.int64, device=self.device)
+                self._check(self.hip.hipMemset(storage, 0, ctypes.c_size_t(size)))
+                self._check(self.hip.hipDeviceSynchronize())
+            else:
+                self._check(self.hip.hipMalloc(ctypes.byref(storage), ctypes.c_size_t(size)))
+            self._check(self.hip.hipIpcGetMemHandle(ctypes.byref(local_handle), storage))
+            handle = bytes(local_handle)
+        except RuntimeError:
+            handle = None
+
+        # Even a rank that failed to export must participate: peers cannot
+        # enter the next handle exchange or start reading a partial mapping.
+        handles = [None] * self.group.size()
+        dist.all_gather_object(handles, handle, group=self.control_group)
+        mapped = []
+        try:
+            if None in handles:
+                raise RuntimeError("Could not export HIP IPC storage on every rank")
+            pointers = []
+            try:
+                for rank, handle in enumerate(handles):
+                    if rank == self.rank:
+                        pointers.append(storage.value)
+                    else:
+                        peer = ctypes.c_void_p()
+                        self._check(
+                            self.hip.hipIpcOpenMemHandle(
+                                ctypes.byref(peer), _HipIpcHandle.from_buffer_copy(handle),
+                                ctypes.c_uint(1),
+                            )
+                        )
+                        mapped.append(peer)
+                        pointers.append(peer.value)
+                table = torch.tensor(pointers, dtype=torch.int64, device=self.device)
+                ready = True
+            except RuntimeError:
+                ready = False
+            status = [None] * self.group.size()
+            dist.all_gather_object(status, ready, group=self.control_group)
+            if not all(status):
+                raise RuntimeError("Could not import HIP IPC storage on every rank")
+        except Exception:
+            for peer in mapped:
+                self.hip.hipIpcCloseMemHandle(peer)
+            if storage.value:
+                self.hip.hipFree(storage)
+            raise
+        return storage, table
 
     def _check(self, code):
         if code:
@@ -156,6 +191,42 @@ class IpcPeerBuffer:
         self.finish()
 
     gather = all_gather
+
+    def exchange_heads(self, input: torch.Tensor, block: int = 2048) -> torch.Tensor:
+        """Pull this owner's rows from each peer into token-major column order.
+
+        Each rank stages [owners * rows, local_columns]. All ranks must use
+        equal shapes and dtypes, and replay collectives in the same order.
+        """
+        ranks = self.group.size()
+        if (
+            self.double_buffer
+            or input.ndim != 2
+            or input.device != self.device
+            or input.size(0) % ranks
+            or input.size(1) * input.element_size() % 4
+            or not 0 < input.nbytes <= self.size
+            or block <= 0
+        ):
+            raise ValueError("Expected single-slot, word-aligned IPC head partitions")
+        if not input.is_contiguous() or input.storage_offset():
+            input = input.clone(memory_format=torch.contiguous_format)
+        rows, cols = input.shape
+        output = input.new_empty((rows // ranks, cols * ranks))
+        words = input.nbytes // (4 * ranks)
+        row_words = cols * input.element_size() // 4
+        self.start()
+        op.ipc_all_gather_stage(input.view(torch.int32), self.storage.value, 0, block)
+        self.barrier()
+        # The offset skips all preceding owners. Interleaving these rows
+        # writes adjacent head slices without gathering the other owners.
+        op.ipc_all_gather_pull(
+            self.peers, output.view(torch.int32), self.rank * words,
+            words, block, self.rank, row_words, False,
+        )
+        self.barrier()
+        self.finish()
+        return output
 
 
 class _HipIpcHandle(ctypes.Structure):

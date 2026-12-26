@@ -37,11 +37,22 @@ class TestAgreement(unittest.TestCase):
 
     def test_all_ranks_must_opt_in(self):
         self.assertEqual(op.ipc_post.wide_grid.required_cus, 72)
+        self.assertEqual(op.ipc_post.medium_grid.required_cus, 64)
         self.assertIs(self.choose(), op.ipc_post.wide_grid)
+        # An older peer does not know about the intermediate grid.
         self.assertIs(self.choose(cu=64), op.ipc_post)
         self.assertIs(self.choose(wide=False), op.ipc_post)
         self.assertIs(self.choose(peer=(80, False)), op.ipc_post)
         self.assertIs(self.choose(blocks=48, peer=(48, True)), op.ipc_post)
+
+    def test_medium_grid_agreement(self):
+        peer = (80, False, True)
+        self.assertIs(self.choose(cu=64, peer=peer), op.ipc_post.medium_grid)
+        self.assertIs(self.choose(cu=72, peer=peer), op.ipc_post.medium_grid)
+        self.assertIs(self.choose(cu=63, peer=peer), op.ipc_post)
+        self.assertIs(self.choose(wide=False, peer=peer), op.ipc_post)
+        self.assertIs(self.choose(peer=(80, False, False)), op.ipc_post)
+        self.assertIs(self.choose(blocks=56, peer=(56, False, True)), op.ipc_post)
 
     def test_explicit_wide_entry_respects_device_limit(self):
         # Inspect launch arguments without executing an IPC kernel.
@@ -49,7 +60,12 @@ class TestAgreement(unittest.TestCase):
         residual = hidden.view(9, -1)
         post = torch.empty(9, 4)
         weight = torch.empty(8, 28672)
-        for cu, blocks, expected in ((64, 80, 0), (72, 48, 0), (72, 80, 1)):
+        for cu, blocks, expected, medium in (
+            (63, 80, 0, 0),
+            (64, 80, 0, 2),
+            (72, 48, 0, 0),
+            (72, 80, 1, 2),
+        ):
             props = SimpleNamespace(multi_processor_count=cu)
             with ExitStack() as stack:
                 stack.enter_context(patch.object(op, "gfx938", return_value=True))
@@ -61,6 +77,10 @@ class TestAgreement(unittest.TestCase):
                 op.ipc_post.wide_grid(1, hidden, residual, post, weight)
                 launch.assert_called_once()
                 self.assertEqual(launch.call_args.args[-2:], (9, expected))
+                launch.reset_mock()
+                op.ipc_post.medium_grid(1, hidden, residual, post, weight)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[-2:], (9, medium))
 
     def test_reject_before_launch(self):
         with self.assertRaisesRegex(RuntimeError, "before graph capture"):
@@ -110,7 +130,8 @@ def _check_rows(comm, stream, meta, rank, rows, modes):
             with torch.cuda.graph(graph, stream=stream):
                 outputs = run(fn)
         launch.assert_called_once()
-        assert launch.call_args.args[-1] == int(fn is op.ipc_post.wide_grid)
+        mode = (op.ipc_post, op.ipc_post.wide_grid, op.ipc_post.medium_grid).index(fn)
+        assert launch.call_args.args[-1] == mode
         graphs.append((graph, outputs))
 
     for iteration in range(3):
@@ -175,7 +196,9 @@ def _worker(rank, store):
         assert post.negotiate(comm, wide=rank != 0) is narrow
         agreed = post.negotiate(comm)
         cu = min(torch.cuda.get_device_properties(i).multi_processor_count for i in range(4))
-        expected = post.wide_grid if cu >= 72 and op._max_blocks() >= 63 else narrow
+        expected = narrow
+        if cu >= 64 and op._max_blocks() >= 63:
+            expected = post.wide_grid if cu >= 72 else post.medium_grid
         assert agreed is expected
         # Deliberately bypass agreement on one rank to exercise the legacy
         # mixed-grid safety net in addition to the two uniform choices.
@@ -184,7 +207,7 @@ def _worker(rank, store):
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             meta = _pool_view(comm, "meta", (1, aiter.meta_size() // 4), torch.int32)
-            for rows in (1, 6, 7, 9, 13, 65, 7):
+            for rows in (1, 6, 7, 9, 12, 13, 24, 36, 48, 65, 7):
                 _check_rows(comm, stream, meta, rank, rows, modes)
             stream.synchronize()
         dist.barrier()

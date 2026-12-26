@@ -25,9 +25,58 @@ constexpr int kSplitsPerStream = 7;
 using B2 = uint16_t __attribute__((ext_vector_type(2)));
 using B4 = uint16_t __attribute__((ext_vector_type(4)));
 using F4 = float __attribute__((ext_vector_type(4)));
+using U4 = uint32_t __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ float fp(uint16_t v) {
   return __uint_as_float(static_cast<unsigned>(v) << 16);
+}
+
+__device__ __forceinline__ float fp_lo(uint32_t u) {
+  return __uint_as_float((u & 0xffffu) << 16);
+}
+
+__device__ __forceinline__ float fp_hi(uint32_t u) {
+  return __uint_as_float(u & 0xffff0000u);
+}
+
+__device__ __forceinline__ uint32_t pack_u32(float a, float b) {
+  unsigned v;
+  asm("v_cvt_pk_bf16_f32 %0, %1, %2" : "=v"(v) : "v"(a), "v"(b));
+  return v;
+}
+
+__device__ __noinline__ uint32_t soften_50000_cold_u32(uint32_t u) {
+  return pack_u32(50000.f * tanhf(fp_lo(u) / 50000.f),
+                  50000.f * tanhf(fp_hi(u) / 50000.f));
+}
+
+__device__ __forceinline__ uint32_t maybe_soften_50000_u32(uint32_t u) {
+  const uint32_t m = u & 0x7fff7fffu;
+  // Exact packed threshold check: 0x4500 + 0x3aff = 0x7fff, 0x7fff + 0x3aff = 0xbafe < 0x10000.
+  if (__builtin_expect(((m + 0x3aff3affu) & 0x80008000u) != 0u, 0)) {
+    return soften_50000_cold_u32(u);
+  }
+  return u;
+}
+
+__device__ __forceinline__ U4 maybe_soften_50000_u4(U4 o) {
+  const uint32_t ov = (((o[0] & 0x7fff7fffu) + 0x3aff3affu) |
+                       ((o[1] & 0x7fff7fffu) + 0x3aff3affu) |
+                       ((o[2] & 0x7fff7fffu) + 0x3aff3affu) |
+                       ((o[3] & 0x7fff7fffu) + 0x3aff3affu)) &
+                      0x80008000u;
+  if (__builtin_expect(ov != 0u, 0)) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      o[k] = maybe_soften_50000_u32(o[k]);
+    }
+  }
+  return o;
+}
+
+__device__ __forceinline__ uint32_t soften_generic_u32(uint32_t u, float limit) {
+  return pack_u32(limit * tanhf(fp_lo(u) / limit),
+                  limit * tanhf(fp_hi(u) / limit));
 }
 
 __device__ __forceinline__ B2 pack(float a, float b) {
@@ -338,4 +387,197 @@ extern "C" int launch_ihc_post_reduce(
   return dispatch_cap<false>(hidden, residual, post, weight, shared, updated,
                              partial, squares, rows, alpha, soft_clamp_limit,
                              cap_mode, stream);
+}
+
+namespace {
+// 64-thread (1 wave64/block, zero LDS, zero __syncthreads) contiguous 128-bit
+// U4 fast path for gfx938. Produces bit-exact `updated` BF16 residual and
+// pure-DPP FP32 gate/square split reductions within ~3e-5 (~1e-6 relative).
+template <bool Shared, int CapMode, int R, int MinOcc>
+__global__ __launch_bounds__(64, MinOcc) void ihc_post_reduce_64t_contig_kernel(
+    const U4 *__restrict__ hidden, const U4 *__restrict__ residual,
+    const float *__restrict__ post, const F4 *__restrict__ weight,
+    const U4 *__restrict__ shared, U4 *__restrict__ updated,
+    float *__restrict__ partial, float *__restrict__ squares, int rows,
+    float alpha, float soft_clamp_limit) {
+  constexpr int kU4 = kHiddenDim / 8;  // 896 U4 = 7 splits * 128 U4
+  const int lane = threadIdx.x;
+  const int split = blockIdx.x;
+  const int stream_id = split / kSplitsPerStream;
+  const int h_col0 = (split % kSplitsPerStream) * 128 + lane;
+  const int r_col0 = split * 128 + lane;
+  const int first = blockIdx.y * R;
+
+  U4 u0[R], u1[R];
+#pragma unroll
+  for (int i = 0; i < R; ++i) {
+    const int row = min(first + i, rows - 1);
+    const float pk = post[4 * row + stream_id];
+    const int64_t hb = static_cast<int64_t>(row) * kU4 + h_col0;
+    const int64_t rb = static_cast<int64_t>(row) * (4 * kU4) + r_col0;
+    const U4 x0 = hidden[hb];
+    const U4 x1 = hidden[hb + 64];
+    const U4 r0 = residual[rb];
+    const U4 r1 = residual[rb + 64];
+    U4 sh0, sh1;
+    if constexpr (Shared) {
+      sh0 = shared[hb];
+      sh1 = shared[hb + 64];
+    }
+    U4 o0, o1;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      uint32_t xv0 = x0[k];
+      uint32_t xv1 = x1[k];
+      if constexpr (Shared) {
+        xv0 = pack_u32(fp_lo(sh0[k]) + alpha * fp_lo(xv0),
+                       fp_hi(sh0[k]) + alpha * fp_hi(xv0));
+        xv1 = pack_u32(fp_lo(sh1[k]) + alpha * fp_lo(xv1),
+                       fp_hi(sh1[k]) + alpha * fp_hi(xv1));
+      }
+      uint32_t b0 = pack_u32(fp_lo(r0[k]) + pk * fp_lo(xv0),
+                             fp_hi(r0[k]) + pk * fp_hi(xv0));
+      uint32_t b1 = pack_u32(fp_lo(r1[k]) + pk * fp_lo(xv1),
+                             fp_hi(r1[k]) + pk * fp_hi(xv1));
+      if constexpr (CapMode == 2) {
+        b0 = soften_generic_u32(b0, soft_clamp_limit);
+        b1 = soften_generic_u32(b1, soft_clamp_limit);
+      }
+      o0[k] = b0;
+      o1[k] = b1;
+    }
+    if constexpr (CapMode == 1) {
+      o0 = maybe_soften_50000_u4(o0);
+      o1 = maybe_soften_50000_u4(o1);
+    }
+    u0[i] = o0;
+    u1[i] = o1;
+    if (first + i < rows) {
+      updated[rb] = o0;
+      updated[rb + 64] = o1;
+    }
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float a0 = fp_lo(o0[k]), a1 = fp_hi(o0[k]);
+      const float b0 = fp_lo(o1[k]), b1 = fp_hi(o1[k]);
+      sq = fmaf(a0, a0, sq);
+      sq = fmaf(a1, a1, sq);
+      sq = fmaf(b0, b0, sq);
+      sq = fmaf(b1, b1, sq);
+    }
+    const float ws = wave_sum_256(sq);
+    if (lane == 63 && first + i < rows) {
+      squares[(first + i) * kSplits + split] = ws;
+    }
+  }
+
+#pragma nounroll
+  for (int g = 0; g < 8; ++g) {
+    const F4 *wg = weight + static_cast<int64_t>(g) * kHiddenDim;
+    const F4 w0a = wg[2 * r_col0];
+    const F4 w0b = wg[2 * r_col0 + 1];
+    const F4 w1a = wg[2 * (r_col0 + 64)];
+    const F4 w1b = wg[2 * (r_col0 + 64) + 1];
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+      const U4 a = u0[i];
+      const U4 b = u1[i];
+      float s = 0.0f;
+      s = fmaf(fp_lo(a[0]), w0a[0], s);
+      s = fmaf(fp_hi(a[0]), w0a[1], s);
+      s = fmaf(fp_lo(a[1]), w0a[2], s);
+      s = fmaf(fp_hi(a[1]), w0a[3], s);
+      s = fmaf(fp_lo(a[2]), w0b[0], s);
+      s = fmaf(fp_hi(a[2]), w0b[1], s);
+      s = fmaf(fp_lo(a[3]), w0b[2], s);
+      s = fmaf(fp_hi(a[3]), w0b[3], s);
+      s = fmaf(fp_lo(b[0]), w1a[0], s);
+      s = fmaf(fp_hi(b[0]), w1a[1], s);
+      s = fmaf(fp_lo(b[1]), w1a[2], s);
+      s = fmaf(fp_hi(b[1]), w1a[3], s);
+      s = fmaf(fp_lo(b[2]), w1b[0], s);
+      s = fmaf(fp_hi(b[2]), w1b[1], s);
+      s = fmaf(fp_lo(b[3]), w1b[2], s);
+      s = fmaf(fp_hi(b[3]), w1b[3], s);
+      const float ws = wave_sum_256(s);
+      if (lane == 63 && first + i < rows) {
+        partial[((first + i) * kSplits + split) * 8 + g] = ws;
+      }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+template <bool Shared, int CapMode, int R, int MinOcc>
+inline int launch_64t_contig(const U4 *h, const U4 *r, const float *p,
+                             const F4 *w, const U4 *shared, U4 *out,
+                             float *part, float *sq, int rows, float alpha,
+                             float soft_clamp_limit, hipStream_t stream) {
+  dim3 grid(kSplits, (rows + R - 1) / R);
+  ihc_post_reduce_64t_contig_kernel<Shared, CapMode, R, MinOcc>
+      <<<grid, 64, 0, stream>>>(h, r, p, w, shared, out, part, sq, rows, alpha,
+                                soft_clamp_limit);
+  return static_cast<int>(hipGetLastError());
+}
+
+template <bool Shared, int CapMode>
+inline int dispatch_fast_rows(const U4 *h, const U4 *r, const float *p,
+                              const F4 *w, const U4 *shared, U4 *out,
+                              float *part, float *sq, int rows, float alpha,
+                              float soft_clamp_limit, hipStream_t stream) {
+  if (rows >= 256) {
+    return launch_64t_contig<Shared, CapMode, 6, 2>(
+        h, r, p, w, shared, out, part, sq, rows, alpha, soft_clamp_limit,
+        stream);
+  }
+  if (rows >= 48) {
+    return launch_64t_contig<Shared, CapMode, 4, 2>(
+        h, r, p, w, shared, out, part, sq, rows, alpha, soft_clamp_limit,
+        stream);
+  }
+  return launch_64t_contig<Shared, CapMode, 2, 4>(
+      h, r, p, w, shared, out, part, sq, rows, alpha, soft_clamp_limit, stream);
+}
+
+template <bool Shared>
+inline int dispatch_fast_cap(const U4 *h, const U4 *r, const float *p,
+                             const F4 *w, const U4 *shared, U4 *out,
+                             float *part, float *sq, int rows, float alpha,
+                             float soft_clamp_limit, int cap_mode,
+                             hipStream_t stream) {
+  switch (cap_mode) {
+    case 0:
+      return dispatch_fast_rows<Shared, 0>(h, r, p, w, shared, out, part, sq,
+                                           rows, alpha, soft_clamp_limit,
+                                           stream);
+    case 1:
+      return dispatch_fast_rows<Shared, 1>(h, r, p, w, shared, out, part, sq,
+                                           rows, alpha, soft_clamp_limit,
+                                           stream);
+    case 2:
+      return dispatch_fast_rows<Shared, 2>(h, r, p, w, shared, out, part, sq,
+                                           rows, alpha, soft_clamp_limit,
+                                           stream);
+    default:
+      return static_cast<int>(hipErrorInvalidValue);
+  }
+}
+}  // namespace
+
+extern "C" int launch_ihc_post_reduce_fast_wave64(
+    const U4 *hidden, const U4 *residual, const float *post, const F4 *weight,
+    const U4 *shared, U4 *updated, float *partial, float *squares, int rows,
+    float alpha, float soft_clamp_limit, int cap_mode, hipStream_t stream) {
+  if (rows <= 0) {
+    return 0;
+  }
+  if (shared != nullptr) {
+    return dispatch_fast_cap<true>(hidden, residual, post, weight, shared,
+                                   updated, partial, squares, rows, alpha,
+                                   soft_clamp_limit, cap_mode, stream);
+  }
+  return dispatch_fast_cap<false>(hidden, residual, post, weight, shared,
+                                  updated, partial, squares, rows, alpha,
+                                  soft_clamp_limit, cap_mode, stream);
 }

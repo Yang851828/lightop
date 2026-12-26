@@ -474,3 +474,124 @@ def test_ihc_post_reduce_uses_input_device_context(
             torch.testing.assert_close(u_cross, u_ref, rtol=0, atol=0)
             torch.testing.assert_close(p_cross, p_ref, rtol=0, atol=0)
             torch.testing.assert_close(s_cross, s_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [0, 1, 7, 47, 48, 128, 255, 256, 512, 1024])
+def test_ihc_post_reduce_fast_wave64_accuracy_and_determinism(rows: int) -> None:
+    """fast_wave64 must match updated bit-for-bit and partial/squares within FP32 rounding."""
+    _require_gfx938()
+    hidden, residual, shared, post, weight = _make_inputs(rows, 9001 + rows)
+    if rows > 0:
+        # Inject extreme values > 2048 to exercise the cold tanhf path on cap=1.
+        residual[0, :16] = 4096.0
+        residual[0, 16:32] = -8192.0
+    modes = (
+        (None, None, 1.0),
+        (50000.0, None, 1.0),
+        (12.5, None, 1.0),
+        (None, shared, 1.0),
+        (50000.0, shared, 2.0),
+        (12.5, shared, -0.5),
+    )
+    for limit, sh, alpha in modes:
+        assert can_use_ihc_post_reduce(
+            hidden,
+            residual,
+            post,
+            weight,
+            soft_clamp_limit=limit,
+            shared=sh,
+            alpha=alpha,
+            reduction_mode="fast_wave64",
+        )
+        u_ref, p_ref, s_ref = _exact_tree_ref(
+            hidden,
+            residual,
+            post,
+            weight,
+            soft_clamp_limit=limit,
+            shared=sh,
+            alpha=alpha,
+        )
+        u1, p1, s1 = ihc_post_reduce(
+            hidden,
+            residual,
+            post,
+            weight,
+            soft_clamp_limit=limit,
+            shared=sh,
+            alpha=alpha,
+            reduction_mode="fast_wave64",
+        )
+        u2, p2, s2 = ihc_post_reduce(
+            hidden,
+            residual,
+            post,
+            weight,
+            soft_clamp_limit=limit,
+            shared=sh,
+            alpha=alpha,
+            reduction_mode="fast_wave64",
+        )
+        torch.cuda.synchronize()
+        # Updated BF16 residual must be 0-bit identical and deterministic.
+        torch.testing.assert_close(u1, u_ref, rtol=0, atol=0)
+        torch.testing.assert_close(u1, u2, rtol=0, atol=0)
+        torch.testing.assert_close(p1, p2, rtol=0, atol=0)
+        torch.testing.assert_close(s1, s2, rtol=0, atol=0)
+        if rows > 0:
+            # Row 0 contains +/-8192 cancellation values; check tight FP32 bounds
+            # on normal rows and cancellation-safe bounds on row 0.
+            torch.testing.assert_close(p1[:1], p_ref[:1], rtol=2e-4, atol=1e-2)
+            torch.testing.assert_close(s1[:1], s_ref[:1], rtol=1e-5, atol=1e-1)
+            if rows > 1:
+                torch.testing.assert_close(p1[1:], p_ref[1:], rtol=1e-5, atol=1e-4)
+                torch.testing.assert_close(s1[1:], s_ref[1:], rtol=1e-5, atol=1e-4)
+
+
+def test_ihc_post_reduce_fast_wave64_validation_and_cuda_graph() -> None:
+    _require_gfx938()
+    hidden, residual, shared, post, weight = _make_inputs(300, 777)
+    assert not can_use_ihc_post_reduce(
+        hidden, residual, post, weight, reduction_mode="unknown"
+    )
+    with pytest.raises(ValueError):
+        ihc_post_reduce(hidden, residual, post, weight, reduction_mode="unknown")
+
+    # 8-byte aligned (not 16-byte aligned) tensor must be accepted by exact_tree
+    # and rejected by fast_wave64.
+    buf = torch.randn((300 * 7168 + 8,), device="cuda", dtype=torch.bfloat16)
+    h8 = buf[4 : 4 + 300 * 7168].view(300, 7168)
+    assert h8.data_ptr() % 8 == 0 and h8.data_ptr() % 16 != 0
+    assert can_use_ihc_post_reduce(h8, residual, post, weight, reduction_mode="exact_tree")
+    assert not can_use_ihc_post_reduce(h8, residual, post, weight, reduction_mode="fast_wave64")
+
+    prepare_ihc_post_reduce()
+    u_e, p_e, s_e = ihc_post_reduce(
+        hidden,
+        residual,
+        post,
+        weight,
+        soft_clamp_limit=50000.0,
+        shared=shared,
+        alpha=2.0,
+        reduction_mode="fast_wave64",
+    )
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        u_g, p_g, s_g = ihc_post_reduce(
+            hidden,
+            residual,
+            post,
+            weight,
+            soft_clamp_limit=50000.0,
+            shared=shared,
+            alpha=2.0,
+            reduction_mode="fast_wave64",
+        )
+    g.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(u_g, u_e, rtol=0, atol=0)
+    torch.testing.assert_close(p_g, p_e, rtol=0, atol=0)
+    torch.testing.assert_close(s_g, s_e, rtol=0, atol=0)

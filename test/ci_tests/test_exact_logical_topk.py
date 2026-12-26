@@ -113,7 +113,6 @@ def test_exact_logical_topk_shapes_and_distributions(
         ref = _ref_exact_logical_topk(logits, ends, k)
         _assert_set_exact(got, ref, ends, width)
 
-
 def test_exact_logical_topk_validation_and_graph() -> None:
     _require_gfx938()
     prepare_exact_logical_topk()
@@ -163,3 +162,50 @@ def test_exact_logical_topk_validation_and_graph() -> None:
     torch.cuda.synchronize()
     _assert_set_exact(out_g, ref2, ends, 8192)
     assert not torch.equal(ref1_sorted.cpu(), ref2.cpu())
+
+
+def test_exact_logical_topk_coarse_fallback_adversarial() -> None:
+    """Exercise all 3 levels of the 11-bit/11-bit/10-bit coarse histogram fallback."""
+    _require_gfx938()
+    torch.manual_seed(9200)
+    rows, width, k = 8, 65536, 1024
+    buf = torch.randn((rows, width + 32), device="cuda", dtype=torch.float32)
+
+    # Hide > kCapacity (3584) high values inside gaps between propose's 128x32 sample blocks
+    # so propose under-estimates pivot and forces gt > kCapacity -> coarse_fallback_prep.
+    gap_idx = []
+    for g in range(127):
+        base = ((g * (width - 32) // 128) & ~3) + 64
+        gap_idx.extend(range(base, min(base + 48, width)))
+    gap_t = torch.tensor(gap_idx, device="cuda", dtype=torch.long)
+
+    # Row 0: Level-0 (2-pass 11-bit) fallback on Gaussian spike
+    buf[0, gap_t] = torch.randn(gap_t.numel(), device="cuda", dtype=torch.float32) + 8.0
+    # Row 1: Level-1 (3-pass 22-bit) narrow cluster > kCapacity in same 11-bit bin
+    buf[1, gap_t] = 10.0 + torch.rand(gap_t.numel(), device="cuda", dtype=torch.float32) * 0.01
+    # Row 2: Level-2 (4-pass 32-bit exact tie) > kCapacity identical values hidden in gaps
+    buf[2].zero_()
+    buf[2, gap_t] = 5.0
+    # Row 3: Level-2 with mixed strictly-greater + massive tie plateau
+    buf[3].zero_()
+    buf[3, gap_t[:250]] = 9.0
+    buf[3, gap_t[250:]] = 5.0
+    # Row 4: All-negative values hidden in gaps (negative IEEE-754 bit-order fallback)
+    buf[4] = -torch.abs(buf[4]) - 20.0
+    buf[4, gap_t] = -1.0 - torch.rand(gap_t.numel(), device="cuda", dtype=torch.float32) * 0.5
+    # Row 5: Extreme narrow 22-bit cluster forcing Level-2 with distinct mantissa bits
+    buf[5, gap_t] = 1.0 + torch.rand(gap_t.numel(), device="cuda", dtype=torch.float32) * 1e-6
+    # Row 6: Mixed -0.0 / +0.0 / -Inf / +Inf / NaN in fallback gap
+    buf[6].fill_(-0.0)
+    buf[6, gap_t] = 0.0
+    buf[6, gap_t[3]] = float("inf")
+    buf[6, gap_t[7]] = float("nan")
+    buf[6, gap_t[11]] = float("-inf")
+    # Row 7: Plain Gaussian control
+
+    ends = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    for logits in (buf[:, :width], buf[:, 1 : width + 1]):  # aligned + unaligned
+        got = exact_logical_topk(logits, ends, k)
+        torch.cuda.synchronize()
+        ref = _ref_exact_logical_topk(logits, ends, k)
+        _assert_set_exact(got, ref, ends, width)

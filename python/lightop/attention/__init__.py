@@ -4,6 +4,12 @@
 """Attention APIs."""
 
 from .glm_xt_csa import glm_xt_csa_compress, glm_xt_csa_prefix_cache_
+from .causal_conv1d_qkv import (
+    can_use_causal_conv1d_varlen_bf16,
+    causal_conv1d_varlen_bf16,
+    is_causal_conv1d_varlen_bf16_prepared,
+    prepare_causal_conv1d_varlen_bf16,
+)
 from .csa_gather_compress import (
     can_use_csa_gather_compress_fp8,
     csa_gather_compress_fp8,
@@ -256,4 +262,12 @@ for _name in ('spark_mla_rope_cat_store', 'indexer_q_rope_hadamard_quant', 'mla_
         __all__.append(_name)
 
 __all__.append("flat_paged_mqa_top256_int8")
+__all__.extend(
+    [
+        "can_use_causal_conv1d_varlen_bf16",
+        "causal_conv1d_varlen_bf16",
+        "is_causal_conv1d_varlen_bf16_prepared",
+        "prepare_causal_conv1d_varlen_bf16",
+    ]
+)
 

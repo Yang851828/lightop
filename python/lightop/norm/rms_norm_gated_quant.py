@@ -15,6 +15,8 @@ from typing import Optional
 import torch
 
 SUPPORTED_KDA_HEADS = frozenset((12, 24, 48, 96))
+_MAX_INT32 = 2**31 - 1
+_MAX_UINT32 = 2**32 - 1
 
 
 @functools.cache
@@ -119,6 +121,32 @@ def prepare_rms_norm_gated_sigmoid_quant_int8() -> None:
     _launch_cp_rank_major_fn()
 
 
+def _launch_grid_fits(total_rows: int, heads: int, mode: int) -> bool:
+    if not (0 <= total_rows <= _MAX_INT32):
+        return False
+    if total_rows == 0:
+        return True
+    if heads == 12:
+        if mode == 1:
+            rows_per_block, block_threads = 1, 64
+        elif mode == 2:
+            rows_per_block, block_threads = 2, 128
+        elif mode == 4:
+            rows_per_block, block_threads = 4, 256
+        else:
+            rows_per_block, block_threads = 1, 192
+    elif heads == 24:
+        rows_per_block, block_threads = 1, 192
+    elif heads == 48:
+        rows_per_block, block_threads = 1, 384
+    elif heads == 96:
+        rows_per_block, block_threads = 1, 768
+    else:
+        return False
+    grid_x = (total_rows + rows_per_block - 1) // rows_per_block
+    return grid_x <= _MAX_INT32 and grid_x * block_threads <= _MAX_UINT32
+
+
 def _resolve_cp_padded_rows(
     rows: int, cp_size: int, padded_rows: Optional[int]
 ) -> Optional[int]:
@@ -133,7 +161,7 @@ def _resolve_cp_padded_rows(
         and not isinstance(padded_rows, bool)
         and padded_rows >= rows
         and padded_rows % cp_size == 0
-        and 0 <= padded_rows <= 2**31 - 1
+        and 0 <= padded_rows <= _MAX_INT32
     ):
         return None
     return padded_rows
@@ -194,11 +222,12 @@ def can_use_rms_norm_gated_sigmoid_quant_int8(
         )
     ):
         return False
-    rows = x.numel() // (x.shape[-2] * 128)
-    if not (0 <= rows <= 2**31 - 1):
+    heads = x.shape[-2]
+    rows = x.numel() // (heads * 128)
+    if not (0 <= rows <= _MAX_INT32):
         return False
     resolved = _resolve_cp_padded_rows(rows, cp_size, padded_rows)
-    return resolved is not None and 0 <= resolved <= 2**31 - 1
+    return resolved is not None and _launch_grid_fits(resolved, heads, mode)
 
 
 def rms_norm_gated_sigmoid_quant_int8(
@@ -276,7 +305,12 @@ def rms_norm_gated_sigmoid_quant_int8(
                     stream,
                 )
             if status != 0:
+                fn_name = (
+                    "launch_rms_norm_gated_sigmoid_quant_int8_cp_rank_major"
+                    if use_cp_rank_major
+                    else "launch_rms_norm_gated_sigmoid_quant_int8"
+                )
                 raise RuntimeError(
-                    f"launch_rms_norm_gated_sigmoid_quant_int8 failed with HIP status {status}"
+                    f"{fn_name} failed with HIP status {status}"
                 )
     return x_q, scales

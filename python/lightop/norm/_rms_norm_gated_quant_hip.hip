@@ -270,16 +270,55 @@ int dispatch_rms_norm_gated_sigmoid_quant_int8(
     int mode,
     float eps,
     hipStream_t stream) {
-  const int total_rows = RankMajor ? padded_rows : rows;
-  if (total_rows <= 0) {
-    return 0;
-  }
   if constexpr (RankMajor) {
     if (rows < 0 || padded_rows < rows || cp_size <= 0 ||
         (padded_rows % cp_size) != 0) {
       return -1;
     }
+  } else if (rows < 0) {
+    return -1;
   }
+  int rows_per_block = 1;
+  int block_threads = 0;
+  switch (heads) {
+    case 12:
+      if (mode == 1) {
+        rows_per_block = 1;
+        block_threads = 64;
+      } else if (mode == 2) {
+        rows_per_block = 2;
+        block_threads = 128;
+      } else if (mode == 4) {
+        rows_per_block = 4;
+        block_threads = 256;
+      } else {
+        rows_per_block = 1;
+        block_threads = 192;
+      }
+      break;
+    case 24:
+      block_threads = 192;
+      break;
+    case 48:
+      block_threads = 384;
+      break;
+    case 96:
+      block_threads = 768;
+      break;
+    default:
+      return -1;
+  }
+  const int total_rows = RankMajor ? padded_rows : rows;
+  if (total_rows == 0) {
+    return 0;
+  }
+  const int64_t grid_x =
+      (static_cast<int64_t>(total_rows) + rows_per_block - 1) / rows_per_block;
+  if (grid_x > 0x7fffffffLL ||
+      grid_x * static_cast<int64_t>(block_threads) > 0xffffffffLL) {
+    return -1;
+  }
+  const unsigned int grid_u = static_cast<unsigned int>(grid_x);
   const int rows_per_rank = RankMajor ? (padded_rows / cp_size) : rows;
   const auto *xp = static_cast<const B8 *>(x);
   const auto *gp = static_cast<const B8 *>(gate);
@@ -289,35 +328,33 @@ int dispatch_rms_norm_gated_sigmoid_quant_int8(
   switch (heads) {
     case 12:
       if (mode == 1) {
-        rms_norm_gated_h12_wave_kernel<1, RankMajor><<<total_rows, 64, 0, stream>>>(
+        rms_norm_gated_h12_wave_kernel<1, RankMajor><<<grid_u, 64, 0, stream>>>(
             xp, gp, wp, qp, sp, rows, padded_rows, cp_size, rows_per_rank, eps);
       } else if (mode == 2) {
-        rms_norm_gated_h12_wave_kernel<2, RankMajor>
-            <<<(total_rows + 1) / 2, 128, 0, stream>>>(
-                xp, gp, wp, qp, sp, rows, padded_rows, cp_size, rows_per_rank, eps);
+        rms_norm_gated_h12_wave_kernel<2, RankMajor><<<grid_u, 128, 0, stream>>>(
+            xp, gp, wp, qp, sp, rows, padded_rows, cp_size, rows_per_rank, eps);
       } else if (mode == 4) {
-        rms_norm_gated_h12_wave_kernel<4, RankMajor>
-            <<<(total_rows + 3) / 4, 256, 0, stream>>>(
-                xp, gp, wp, qp, sp, rows, padded_rows, cp_size, rows_per_rank, eps);
+        rms_norm_gated_h12_wave_kernel<4, RankMajor><<<grid_u, 256, 0, stream>>>(
+            xp, gp, wp, qp, sp, rows, padded_rows, cp_size, rows_per_rank, eps);
       } else {
         rms_norm_gated_sigmoid_quant_int8_kernel<12, 192, RankMajor>
-            <<<total_rows, 192, 0, stream>>>(
+            <<<grid_u, 192, 0, stream>>>(
                 xp, gp, wp, qp, sp, rows, cp_size, rows_per_rank, eps);
       }
       break;
     case 24:
       rms_norm_gated_sigmoid_quant_int8_kernel<24, 192, RankMajor>
-          <<<total_rows, 192, 0, stream>>>(
+          <<<grid_u, 192, 0, stream>>>(
               xp, gp, wp, qp, sp, rows, cp_size, rows_per_rank, eps);
       break;
     case 48:
       rms_norm_gated_sigmoid_quant_int8_kernel<48, 384, RankMajor>
-          <<<total_rows, 384, 0, stream>>>(
+          <<<grid_u, 384, 0, stream>>>(
               xp, gp, wp, qp, sp, rows, cp_size, rows_per_rank, eps);
       break;
     case 96:
       rms_norm_gated_sigmoid_quant_int8_kernel<96, 768, RankMajor>
-          <<<total_rows, 768, 0, stream>>>(
+          <<<grid_u, 768, 0, stream>>>(
               xp, gp, wp, qp, sp, rows, cp_size, rows_per_rank, eps);
       break;
     default:

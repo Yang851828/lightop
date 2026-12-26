@@ -157,9 +157,12 @@ def test_kda_rms_norm_gated_quant_capture_guard(
     _require_gfx938()
 
     kda_mod._launch_fn.cache_clear()
+    kda_mod._launch_cp_rank_major_fn.cache_clear()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="prepare_rms_norm_gated_sigmoid_quant_int8"):
         kda_mod._launch_fn()
+    with pytest.raises(RuntimeError, match="prepare_rms_norm_gated_sigmoid_quant_int8"):
+        kda_mod._launch_cp_rank_major_fn()
 
 
 @pytest.mark.parametrize("mode", [0, 1, 2, 4])
@@ -308,6 +311,7 @@ def test_kda_rms_norm_gated_quant_cp_rank_major_rejects_invalid() -> None:
         (8, 13),
         (8, 18),
         (8, True),
+        (8, ((2**32 // 64) + 8)),
     ):
         assert not can_use_rms_norm_gated_sigmoid_quant_int8(
             x, g, w, 1e-6, cp_size=cp_size, padded_rows=padded_rows
@@ -316,6 +320,68 @@ def test_kda_rms_norm_gated_quant_cp_rank_major_rejects_invalid() -> None:
             rms_norm_gated_sigmoid_quant_int8(
                 x, g, w, 1e-6, cp_size=cp_size, padded_rows=padded_rows
             )
+
+    x96 = torch.randn((1, 2, 96, 128), device="cuda", dtype=torch.bfloat16)
+    g96 = torch.randn_like(x96)
+    oversized_h96 = ((2**32 // 768) // 8 + 1) * 8
+    assert not can_use_rms_norm_gated_sigmoid_quant_int8(
+        x96, g96, w, 1e-6, mode=1, cp_size=8, padded_rows=oversized_h96
+    )
+    with pytest.raises(ValueError):
+        rms_norm_gated_sigmoid_quant_int8(
+            x96, g96, w, 1e-6, mode=1, cp_size=8, padded_rows=oversized_h96
+        )
+
+
+def test_kda_rms_norm_gated_quant_c_entry_validation() -> None:
+    _require_gfx938()
+    prepare_rms_norm_gated_sigmoid_quant_int8()
+    fn_seq = kda_mod._launch_fn()
+    fn_rm = kda_mod._launch_cp_rank_major_fn()
+
+    # Parameter validation must precede the 0-row early return.
+    assert fn_rm(0, 0, 0, 0, 0, 4, 0, 8, 12, 1, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, 0, 0, 0, 12, 1, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, 0, 0, -4, 12, 1, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, -1, 0, 8, 12, 1, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, 0, 8, 3, 12, 1, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, 0, 0, 8, 16, 1, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, 0, 0, 8, 12, 1, 1e-6, 0) == 0
+
+    assert fn_seq(0, 0, 0, 0, 0, -1, 12, 1, 1e-6, 0) == -1
+    assert fn_seq(0, 0, 0, 0, 0, 0, 16, 1, 1e-6, 0) == -1
+    assert fn_seq(0, 0, 0, 0, 0, 0, 12, 1, 1e-6, 0) == 0
+
+    # Grid ceil-div must not overflow int32 near INT_MAX and must reject
+    # launches where grid.x * block.x > UINT32_MAX.
+    int32_max = 2**31 - 1
+    assert fn_seq(0, 0, 0, 0, 0, int32_max, 12, 2, 1e-6, 0) == -1
+    assert fn_seq(0, 0, 0, 0, 0, int32_max, 12, 4, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, 0, int32_max, 1, 12, 2, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, 0, int32_max, 1, 12, 4, 1e-6, 0) == -1
+    assert fn_rm(0, 0, 0, 0, 0, 0, 6_000_000, 8, 96, 1, 1e-6, 0) == -1
+
+
+def test_kda_rms_norm_gated_quant_error_message_distinguishes_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _require_gfx938()
+    x = torch.randn((1, 8, 12, 128), device="cuda", dtype=torch.bfloat16)
+    g = torch.randn_like(x)
+    w = torch.randn((128,), device="cuda", dtype=torch.bfloat16)
+
+    monkeypatch.setattr(kda_mod, "_launch_fn", lambda: (lambda *args: -7))
+    with pytest.raises(
+        RuntimeError, match=r"^launch_rms_norm_gated_sigmoid_quant_int8 failed"
+    ):
+        rms_norm_gated_sigmoid_quant_int8(x, g, w, 1e-6)
+
+    monkeypatch.setattr(kda_mod, "_launch_cp_rank_major_fn", lambda: (lambda *args: -9))
+    with pytest.raises(
+        RuntimeError,
+        match=r"^launch_rms_norm_gated_sigmoid_quant_int8_cp_rank_major failed",
+    ):
+        rms_norm_gated_sigmoid_quant_int8(x, g, w, 1e-6, cp_size=8, padded_rows=8)
 
 
 def test_kda_rms_norm_gated_quant_cp_rank_major_cuda_graph() -> None:

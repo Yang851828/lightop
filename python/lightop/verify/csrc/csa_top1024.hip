@@ -115,10 +115,16 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   const int upper = min(a.columns, max(len[0], len[1]));
   if (start >= upper)
     return;
+  // Stripe both packed counts across four replicas. XOR shifts a hot
+  // bucket to four different banks without changing the logical bin.
   // The query barrier below also makes this initialization visible.
-  __shared__ unsigned bins[256];
-  bins[threadIdx.x] = 0;
-  const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+  __shared__ unsigned bins[4][256];
+#pragma unroll
+  for (int w = 0; w < 4; ++w)
+    bins[w][threadIdx.x] = 0;
+  // Keep page bounds and the staging offset uniform within a wave.
+  const int wave = uniform(threadIdx.x / 64), lane = threadIdx.x % 64;
+  const int replica = lane % 4;
   const int *table = a.table + (row / a.steps) * a.table_stride;
   extern __shared__ __align__(1024) uint8_t scratch[];
   // Each wave handles two adjacent pages per 256-column strip. Gather
@@ -241,14 +247,18 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
         const bool valid = col < len[r];
         const float score = (pair[hi] + other) * scale;
         a.scores[(row + r) * a.columns + col] = valid ? score : -INFINITY;
-        if (valid)
-          atomicAdd(bins + (csa_pair::bucket(score) - 384), 1u << (16 * r));
+        if (valid) {
+          const unsigned bin = csa_pair::bucket(score) - 384;
+          atomicAdd(&bins[replica][bin ^ (replica * 8)], 1u << (16 * r));
+        }
       }
     }
   }
   __syncthreads();
+  // Each half sums to at most Span, so the low count cannot carry.
   hist[(blockIdx.x * gridDim.y + blockIdx.y) * 256 + threadIdx.x] =
-      bins[threadIdx.x];
+      (bins[0][threadIdx.x] + bins[1][threadIdx.x ^ 8]) +
+      (bins[2][threadIdx.x ^ 16] + bins[3][threadIdx.x ^ 24]);
 }
 #undef WAIT
 } // namespace

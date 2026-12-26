@@ -228,3 +228,111 @@ def test_causal_conv1d_varlen_bf16_validation_and_cuda_graph() -> None:
     torch.testing.assert_close(kg, ke, rtol=0, atol=0)
     torch.testing.assert_close(vg, ve, rtol=0, atol=0)
     torch.testing.assert_close(pool_g, pool_e, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cp_size", [1, 3, 8])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+def test_causal_conv1d_rank_major_and_kda_helpers_bit_exact(
+    cp_size: int, weight_dtype: torch.dtype
+) -> None:
+    _require_gfx938()
+    from lightop.attention import (
+        can_use_copy_conv_track_states_bf16,
+        can_use_copy_ssm_slots_inplace,
+        can_use_cp_reorder_kda_gates_bf16,
+        copy_conv_track_states_bf16,
+        copy_ssm_slots_inplace,
+        cp_reorder_kda_gates_bf16,
+    )
+
+    torch.manual_seed(91 + cp_size)
+    dev = torch.device("cuda")
+    seq_lens = [1, 2, 3, 19, 137, 64]
+    total_tokens = sum(seq_lens)
+    rows_per_rank = (total_tokens + cp_size - 1) // cp_size
+    padded_rows = rows_per_rank * cp_size
+    C = 4608
+    splits = (1536, 1536, 1536)
+
+    def _to_rank_major(t: torch.Tensor) -> torch.Tensor:
+        if cp_size == 1:
+            return t.contiguous()
+        pad = t.new_zeros((padded_rows, t.shape[1]))
+        pad[: t.shape[0]] = t
+        return pad.reshape(rows_per_rank, cp_size, t.shape[1]).transpose(0, 1).flatten(0, 1).contiguous()
+
+    # 1. Rank-major causal_conv1d matches token-order 0-bit
+    x_seq = torch.randn((total_tokens, C), device=dev, dtype=torch.bfloat16)
+    x_rm = _to_rank_major(x_seq)
+    w = torch.randn((C, 4), device=dev, dtype=weight_dtype)
+    pool_orig = torch.randn((len(seq_lens) + 4, 3, C), device=dev, dtype=torch.bfloat16)
+    qsl = torch.tensor([0] + [sum(seq_lens[: i + 1]) for i in range(len(seq_lens))], device=dev, dtype=torch.int32)
+    cidx = torch.arange(len(seq_lens), device=dev, dtype=torch.int32)
+    hi = torch.tensor([True, False, True, True, True, False], device=dev, dtype=torch.bool)
+
+    pool_seq = pool_orig.clone()
+    rq, rk, rv = causal_conv1d_varlen_bf16(
+        x_seq, w, None, pool_seq, qsl, cidx, hi, max(seq_lens), activation="silu", splits=splits
+    )
+    pool_rm = pool_orig.clone()
+    gq, gk, gv = causal_conv1d_varlen_bf16(
+        x_rm,
+        w,
+        None,
+        pool_rm,
+        qsl,
+        cidx,
+        hi,
+        max(seq_lens),
+        activation="silu",
+        splits=splits,
+        cp_size=cp_size,
+        cp_rows_per_rank=rows_per_rank if cp_size > 1 else 0,
+        total_tokens=total_tokens,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(gq, rq, rtol=0, atol=0)
+    torch.testing.assert_close(gk, rk, rtol=0, atol=0)
+    torch.testing.assert_close(gv, rv, rtol=0, atol=0)
+    torch.testing.assert_close(pool_rm, pool_seq, rtol=0, atol=0)
+
+    # 2. Fused KDA gate reorder matches token-order 0-bit
+    fa_seq = torch.randn((total_tokens, 128), device=dev, dtype=torch.bfloat16)
+    ga_seq = torch.randn((total_tokens, 128), device=dev, dtype=torch.bfloat16)
+    beta_seq = torch.randn((total_tokens, 12), device=dev, dtype=torch.bfloat16)
+    fa_rm, ga_rm, beta_rm = _to_rank_major(fa_seq), _to_rank_major(ga_seq), _to_rank_major(beta_seq)
+    assert can_use_cp_reorder_kda_gates_bf16(fa_rm, ga_rm, beta_rm, cp_size, total_tokens)
+    fa_got, ga_got, beta_got = cp_reorder_kda_gates_bf16(fa_rm, ga_rm, beta_rm, cp_size, total_tokens)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(fa_got, fa_seq, rtol=0, atol=0)
+    torch.testing.assert_close(ga_got, ga_seq, rtol=0, atol=0)
+    torch.testing.assert_close(beta_got, beta_seq, rtol=0, atol=0)
+
+    # 3. C2 copy_conv_track_states_bf16 (slot-strided pool + rank-major x) matches PyTorch 0-bit
+    pool_backing = torch.randn((16, 4, C), device=dev, dtype=torch.bfloat16)
+    track_idx = torch.tensor([[0, 0, 0], [1, 2, 3], [total_tokens - 3, total_tokens - 2, total_tokens - 1]], device=dev, dtype=torch.int64)
+    dst_slots = torch.tensor([11, 13, 15], device=dev, dtype=torch.int64)
+    pool_ref = pool_backing.clone()[:, :3, :]
+    conv_ref = pool_ref.transpose(-1, -2)
+    conv_ref[dst_slots] = x_seq.transpose(0, 1)[:, track_idx].transpose(0, 1)
+    pool_got = pool_backing.clone()[:, :3, :]
+    assert can_use_copy_conv_track_states_bf16(
+        x_rm, pool_got, track_idx, dst_slots, cp_size=cp_size, cp_rows_per_rank=rows_per_rank if cp_size > 1 else 0
+    )
+    copy_conv_track_states_bf16(
+        x_rm, pool_got, track_idx, dst_slots, cp_size=cp_size, cp_rows_per_rank=rows_per_rank if cp_size > 1 else 0
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(pool_got, pool_ref, rtol=0, atol=0)
+
+    # 4. C3 copy_ssm_slots_inplace matches PyTorch 0-bit
+    ssm = torch.randn((24, 12, 128, 128), device=dev, dtype=weight_dtype)
+    src_s = torch.tensor([0, 2, 5, 7], device=dev, dtype=torch.int64)
+    dst_s = torch.tensor([12, 15, 19, 23], device=dev, dtype=torch.int64)
+    ssm_ref = ssm.clone()
+    ssm_ref[dst_s] = ssm_ref[src_s]
+    ssm_got = ssm.clone()
+    assert can_use_copy_ssm_slots_inplace(ssm_got, src_s, dst_s)
+    copy_ssm_slots_inplace(ssm_got, src_s, dst_s)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(ssm_got, ssm_ref, rtol=0, atol=0)

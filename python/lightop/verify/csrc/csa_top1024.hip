@@ -592,7 +592,7 @@ __device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
 
 // Each aligned vector belongs to a tile that the scorer wrote in full.
 // Padding is excluded from all votes and candidate stores.
-template <class Visit>
+template <bool Staged, class Visit>
 __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit) {
   // Issue independent vector reads before the divergent LDS updates.
   // Only the last group needs per-column bounds checks.
@@ -611,15 +611,92 @@ __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit)
         visit(key(v[k][i]), unsigned(j + k * step + i));
     }
   }
+  if constexpr (Staged) {
+    // Pipeline the remaining vectors. Only the last can contain padding.
+    int j = full + 4 * threadIdx.x;
+    if (j < n) {
+      F4 v = *reinterpret_cast<const F4 *>(row + j);
 #pragma unroll 1
-  for (int j = full + 4 * threadIdx.x; j < n; j += step) {
-    const F4 v = *reinterpret_cast<const F4 *>(row + j);
+      for (; j + step < n; j += step) {
+        const F4 next = *reinterpret_cast<const F4 *>(row + j + step);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      if (j + i < n)
-        visit(key(v[i]), unsigned(j + i));
+        for (int i = 0; i < 4; ++i)
+          visit(key(v[i]), unsigned(j + i));
+        v = next;
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        if (j + i < n)
+          visit(key(v[i]), unsigned(j + i));
+    }
+  } else {
+#pragma unroll 1
+    for (int j = full + 4 * threadIdx.x; j < n; j += step) {
+      const F4 v = *reinterpret_cast<const F4 *>(row + j);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (j + i < n)
+          visit(key(v[i]), unsigned(j + i));
+      }
     }
   }
+}
+
+// Probe four adjacent keys per stratum on overflow (n > capacity > 4*kBins).
+// Aim between K and capacity to tolerate estimation error. Only an exact
+// full-row count can authorize the bound. A miss keeps the original cut,
+// population and quota intact for the full radix vote.
+template <class Storage>
+__device__ __forceinline__ unsigned sample_bound(
+    Storage &sm, const float *row, unsigned n, unsigned lo, unsigned hi,
+    int shift, unsigned capacity, bool &ties) {
+  const unsigned t = threadIdx.x;
+  constexpr unsigned probes = 4;
+  constexpr unsigned samples = probes * kBins;
+  constexpr unsigned target = 2 * kK;
+  const unsigned rank = (target * samples + n - 1) / n;
+  unsigned above = 0, need = rank;
+  unsigned sample[probes];
+#pragma unroll
+  for (unsigned i = 0; i < probes; ++i) {
+    const unsigned index = uint64_t(t) * n / kBins + i;
+    // Higher buckets always win and count toward the sampled rank.
+    sample[i] = min(key(row[index]), hi);
+  }
+  for (; shift >= 0; shift -= 10) {
+    sm.hist[t] = 0;
+    if (t == 0)
+      sm.bucket = 0;
+    __syncthreads();
+#pragma unroll
+    for (unsigned v : sample)
+      if (lo <= v && v <= hi)
+        add_votes(sm.hist, (v >> shift) & 1023u);
+    __syncthreads();
+    const unsigned votes = sm.hist[kBins - 1 - t];
+    const unsigned before = prefix(sm, votes);
+    if (before < need && need <= before + votes) {
+      // Pack the digit and prefix without touching the full-row fallback state.
+      sm.size = ((kBins - 1 - t) << 16) | before;
+      sm.bucket = before + votes;
+    }
+    __syncthreads();
+    const unsigned count = sm.bucket;
+    if (!count)
+      return 0;
+    const unsigned hit = sm.size;
+    __syncthreads();
+    lo = max(lo, (lo & (~1023u << shift)) | ((hit >> 16) << shift));
+    hi = min(hi, lo | ((1u << shift) - 1));
+    // count already includes this digit's higher bins.
+    if (uint64_t(above + count) * n <= capacity * samples)
+      return lo;
+    const unsigned skipped = hit & 0xffffu;
+    above += skipped;
+    need -= skipped;
+  }
+  ties = true;
+  return lo;
 }
 
 // Unpack each tile before summing. A whole row can overflow either half.
@@ -665,14 +742,65 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   unsigned lo = csa_pair::lower_bound_key(cut);
   unsigned hi = cut == 639 ? ~0u : csa_pair::lower_bound_key(cut + 1) - 1;
   unsigned kept = 0;
-  for (int shift = csa_pair::tail(cut) ? 20 : 10;; shift -= 10) {
+  int shift = csa_pair::tail(cut) ? 20 : 10;
+  if (Staged && (kK - sm.need) + sm.population > capacity && lo != hi) {
+    // This branch is block-uniform. Finish reading cut before reusing sm.bucket.
+    __syncthreads();
+    bool ties = false;
+    const unsigned bound =
+        sample_bound(sm, row, n, lo, hi, shift, capacity, ties);
+    if (ties) {
+      // A large sampled plateau may straddle K. Verify both sides before
+      // letting the windowed bitmap apply the low-index tie break.
+      unsigned greater = 0, equal = 0;
+      visit_keys<Staged>(row, n, [&](unsigned v, unsigned) {
+        greater += v > bound;
+        equal += v == bound;
+      });
+      const unsigned above = prefix(sm, greater) + greater;
+      __syncthreads();
+      const unsigned same = prefix(sm, equal) + equal;
+      if (t == kBins - 1) {
+        sm.size = above;
+        sm.bucket = same;
+      }
+      __syncthreads();
+      if (sm.size < kK && sm.size + sm.bucket >= kK) {
+        lo = hi = bound;
+        if (t == 0) {
+          sm.need = kK - sm.size;
+          sm.population = sm.bucket;
+        }
+      }
+      __syncthreads();
+    } else if (bound > lo) {
+      if (t == 0)
+        sm.size = 0;
+      __syncthreads();
+      visit_keys<Staged>(row, n, [&](unsigned v, unsigned col) {
+        if (v >= bound) {
+          const unsigned pos = atomicAdd(&sm.size, 1u);
+          if (pos < capacity)
+            sm.candidates[pos] = {v, col};
+        }
+      });
+      __syncthreads();
+      // At least K keys above the inclusive bound prove every omitted
+      // key loses. If the estimate missed, run the original full vote.
+      const unsigned size = sm.size;
+      if (size >= kK && size <= capacity)
+        kept = size;
+      __syncthreads();
+    }
+  }
+  for (;; shift -= 10) {
     const unsigned eligible = (kK - sm.need) + sm.population;
     if (!kept && eligible <= capacity) {
       kept = eligible;
       if (t == 0)
         sm.size = 0;
       __syncthreads();
-      visit_keys(row, n, [&](unsigned v, unsigned col) {
+      visit_keys<Staged>(row, n, [&](unsigned v, unsigned col) {
         if (v >= lo) {
           const unsigned pos = atomicAdd(&sm.size, 1u);
           sm.candidates[pos] = {v, col};
@@ -693,7 +821,7 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
       for (unsigned j = t; j < kept; j += kBins)
         vote(sm.candidates[j].ordered, 0);
     } else {
-      visit_keys(row, n, vote);
+      visit_keys<Staged>(row, n, vote);
     }
     __syncthreads();
     find_cut(sm, sm.hist[kBins - 1 - t], sm.need);

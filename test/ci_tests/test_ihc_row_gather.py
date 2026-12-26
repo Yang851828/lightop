@@ -33,6 +33,8 @@ def test_ihc_row_gather():
         (16, True, False),
         (48, False, False),
         (24, True, False),
+        (36, False, False),
+        (36, True, False),
         (7, True, False),
         (6, True, True),
         (23, False, False),

@@ -8,7 +8,8 @@ import torch
 from ._aiter import ipc_library
 from ._jit import INT, PTR, bind, gfx938, launch, tensor
 
-_WIDE_CUS = 72
+_NARROW, _WIDE, _MEDIUM = range(3)  # launch ABI in ipc_post.hip
+_REQUIRED_CUS = (0, 72, 64)
 
 
 @cache
@@ -24,11 +25,24 @@ def _max_blocks():
     return ipc_library("ipc_post.hip").lightop_ihc_ipc_post_max_blocks()
 
 
-def _can_widen(device):
-    return (
-        torch.cuda.get_device_properties(device).multi_processor_count >= _WIDE_CUS
-        and _max_blocks() >= 63
-    )
+def _grid_support(device, enabled=True):
+    # Each grid uses the same logical signal slots, even with fewer CTAs.
+    slots = _max_blocks()
+    cus = 0
+    if enabled and slots >= 63:
+        cus = torch.cuda.get_device_properties(device).multi_processor_count
+    # Keep the legacy (slots, wide) prefix for mixed-version groups.
+    return slots, cus >= _REQUIRED_CUS[_WIDE], cus >= _REQUIRED_CUS[_MEDIUM]
+
+
+def _select_grid(peers):
+    if None in peers or len({p[0] for p in peers}) != 1:
+        raise RuntimeError("Incompatible TP4 IPC communicators or AITER signal capacities")
+    if all(p[_WIDE] for p in peers):
+        return ipc_post.wide_grid
+    if all(len(p) > _MEDIUM and p[_MEDIUM] for p in peers):
+        return ipc_post.medium_grid
+    return ipc_post
 
 
 def negotiate(comm, *, wide=True):
@@ -41,11 +55,9 @@ def negotiate(comm, *, wide=True):
         raise ValueError("IPC post requires the communicator's TP4 group")
     peers = [None] * 4
     usable = not comm.disabled and comm.transport == "ipc" and bool(comm._ptr)
-    local = (_max_blocks(), wide and _can_widen(comm.device)) if usable else None
+    local = _grid_support(comm.device, wide) if usable else None
     dist.all_gather_object(peers, local, group=comm.group)
-    if None in peers or len({p[0] for p in peers}) != 1:
-        raise RuntimeError("Incompatible TP4 IPC communicators or AITER signal capacities")
-    return ipc_post.wide_grid if all(p[1] for p in peers) else ipc_post
+    return _select_grid(peers)
 
 
 def ipc_post(comm_ptr, hidden, residual, post, weight, *, wide=False):
@@ -54,6 +66,11 @@ def ipc_post(comm_ptr, hidden, residual, post, weight, *, wide=False):
     comm_ptr must be a live AITER IPC communicator. All ranks must use the
     same stream order and matching metadata, including the pool registration.
     """
+    mode = _WIDE if wide else _NARROW
+    return _ipc_post(comm_ptr, hidden, residual, post, weight, mode=mode)
+
+
+def _ipc_post(comm_ptr, hidden, residual, post, weight, *, mode):
     if not comm_ptr or not gfx938(hidden):
         raise ValueError("Expected a live AITER IPC communicator and gfx938 tensor")
     if hidden.ndim != 2 or hidden.size(0) % 4 or not 0 < hidden.numel() < 2**31:
@@ -75,9 +92,10 @@ def ipc_post(comm_ptr, hidden, residual, post, weight, *, wide=False):
         partial = post.new_empty((rows, 28, 8))
         squares = post.new_empty((rows, 28))
         args = hidden, residual, post, weight, updated, partial, squares
-        # Also guard the legacy explicit entry point on smaller devices.
-        wide = wide and _can_widen(d)
-        launch(_module(), comm_ptr, *(t.data_ptr() for t in args), rows, int(wide))
+        # Also guard explicit entry points on smaller devices.
+        if mode != _NARROW and not _grid_support(d)[mode]:
+            mode = _NARROW
+        launch(_module(), comm_ptr, *(t.data_ptr() for t in args), rows, mode)
     return updated, partial, squares
 
 
@@ -87,10 +105,14 @@ def prepare():
     return ipc_post
 
 
+def _grid_binding(mode):
+    fn = partial(_ipc_post, mode=mode)
+    fn.supports_variable_rows = True
+    fn.required_cus = _REQUIRED_CUS[mode]
+    return fn
+
+
 ipc_post.supports_variable_rows = True
 ipc_post.negotiate = negotiate
-# Experimental entry for integrations that already negotiate on their TP group.
-# Leave headroom above the 63 polling blocks. Use a single ordered stream.
-ipc_post.wide_grid = partial(ipc_post, wide=True)
-ipc_post.wide_grid.supports_variable_rows = True
-ipc_post.wide_grid.required_cus = _WIDE_CUS
+ipc_post.wide_grid = _grid_binding(_WIDE)
+ipc_post.medium_grid = _grid_binding(_MEDIUM)

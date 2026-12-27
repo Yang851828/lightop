@@ -15,11 +15,19 @@ reduce = ipc_post.negotiate(comm, wide=True)  # all four ranks, once, outside ca
 updated, partial, squares = reduce(comm._ptr, projection, residual, post, weight)
 ~~~
 
-Negotiation uses the communicator's CPU process group. All four ranks must participate in the same order. Any opt-out, device below 72 CUs or common AITER block capacity below 63 selects the default grid for everyone. An unusable communicator or inconsistent AITER block capacity raises before the GPU collective. Retain the returned callable for graph capture and replay. Never retry a failed collective.
+Negotiation uses the communicator's CPU process group. All four ranks must participate in the same order. An unusable communicator or inconsistent AITER block capacity raises before the GPU collective. Retain the returned callable for graph capture and replay. Never retry a failed collective.
 
-The default `ipc_post` launches `min(7*M, 42)` blocks. The experimental `ipc_post.wide_grid` launches up to `min(7*M, 63)`. Its `required_cus` is **72**. Integrations with an existing TP4 capability exchange may select these entry points directly after agreement. The wide entry also enforces the local CU and block limits.
+If any rank passes `wide=False` or the common AITER capacity is below 63 signal slots, all ranks use the default grid. Otherwise, negotiation selects the first grid supported by every rank. `M` is the number of rows per rank.
 
-Use a single ordered stream per rank and keep competing GPU work off these devices. The kernel uses 1024-thread blocks with spinning peer barriers. The CU threshold leaves scheduling headroom but cannot guarantee forward progress under contention. On 64-CU devices use the default grid.
+| Entry point | Blocks | Minimum CUs per rank (`required_cus`) |
+| --- | --- | --- |
+| `ipc_post.wide_grid` | `min(7*M, 63)` | 72 |
+| `ipc_post.medium_grid` | `min(7*M, 56)` | 64 |
+| `ipc_post` (default) | `min(7*M, 42)` | No additional CU requirement |
+
+The medium grid requires explicit support from all four ranks. For example, a group with both 64- and 72-CU devices selects the medium grid if all ranks advertise it. If a legacy peer reports only its slot count and wide-grid support, that group uses the default grid. Integrations with their own TP4 capability exchange may select an entry point directly after agreement. Both larger grids also enforce local CU and slot limits.
+
+Use a single ordered stream per rank and keep competing GPU work off these devices. The kernel uses 1024-thread blocks with spinning peer barriers. The CU threshold leaves scheduling headroom but cannot guarantee forward progress under contention.
 
 ## Layout and lifetime
 
@@ -37,8 +45,8 @@ All ranks must supply the same positive shard length `M` and collective order. U
 
 Each rank reduces its own shard in owner-first order. Persistent blocks fetch up to two rows at a time, including single-row tails. Keep the communicator, registered addresses and graph inputs alive through the last replay. Reuse the pool only after this collective finishes on the same stream.
 
-Both grids advance the same logical signal slots, up to 63 when AITER supports them and 42 otherwise. For more than six rows a default-grid block may service a second slot. This protects legacy callers against a missing peer signal if they accidentally mix grid sizes. It still requires matching versions, rows and collective order on every rank.
+All three grids advance the same logical signal slots, up to 63 when AITER supports them and 42 otherwise. A block can service a second slot above six rows on the default grid or above eight rows on the medium grid. For example, at nine rows the first seven medium-grid blocks also signal slots 56–62. This protects legacy callers against a missing peer signal if they accidentally mix grid sizes. It still requires matching versions, rows and collective order on every rank.
 
 ## Regression check
 
-On four idle gfx938 devices with AITER installed, run `python -m pytest -v test/ci_tests/test_verify_ipc_post.py`. The test compares all three outputs against one-row reductions with the same inputs, replays graphs, reuses the registered pool and checks signal epochs. See [JIT setup](verify_jit.md).
+On four idle gfx938 devices with AITER installed, run `python -m pytest -v test/ci_tests/test_verify_ipc_post.py`. The test runs each supported grid on all ranks, then pairs each larger grid on rank 0 with the default grid on the other ranks. It compares all three outputs against one-row reductions with the same inputs, replays graphs, reuses the registered pool and checks signal epochs. See [JIT setup](verify_jit.md).

@@ -101,22 +101,41 @@ def _ihc_pull_row(
     PLANE: tl.constexpr,
     CAPACITY: tl.constexpr,
 ):
-    # Each of eight waves polls all four notifications, including our own.
-    # A single acquire per wave precedes the three independent peer reads.
+    # Only immutable peer bases may be loaded before the acquire.
     c = tl.arange(0, BLOCK_D)
+    single_plane: tl.constexpr = not (BF16 and Q)
+    ptrs = ()
+    if single_plane:
+        for j in tl.static_range(1, 4):
+            ptrs += (tl.load(Peers + (RANK + j) % 4) + slot,)
     _ihc_acquire_row(
         flags + PLANE + (tl.arange(0, 512) % 4), epoch + tl.full((512,), 0, tl.uint32)
     )
+    # Issue the three independent transfers together for a single plane.
+    # With BF16 + requantization, consume one peer at a time to limit
+    # simultaneous remote reads and live vectors.
+    values = ()
+    scales = ()
+    if single_plane:
+        for j in tl.static_range(1, 4):
+            src = tl.multiple_of(ptrs[j - 1].to(tl.pointer_type(tl.int8)), 16)
+            if BF16:
+                bf = src.to(tl.pointer_type(tl.bfloat16))
+                values += (tl.load(bf + token * D + c, c < D, 0),)
+            else:
+                qsrc = src + 2 * CAPACITY * D
+                values += (tl.load(qsrc + token * D + c, c < D, 0),)
+                scale = (qsrc + CAPACITY * D).to(tl.pointer_type(tl.float32))
+                scales += (tl.load(scale + token),)
     for j in tl.static_range(1, 4):
         peer = (RANK + j) % 4
-        addr = tl.load(Peers + peer) + slot
-        src = tl.multiple_of(addr.to(tl.pointer_type(tl.int8)), 16)
         row = OUTPUT_STRIDE * peer + token
-        if BF16:
+        if BF16 and Q:
+            addr = tl.load(Peers + peer) + slot
+            src = tl.multiple_of(addr.to(tl.pointer_type(tl.int8)), 16)
             bf = src.to(tl.pointer_type(tl.bfloat16))
             x = tl.load(bf + token * D + c, c < D, 0)
             tl.store(OutBF16 + row * D + c, x, c < D)
-        if Q and BF16:
             # The indexer already needs the BF16 payload. Reconstruct the
             # exact INT8 operand from those bits and the producer's absmax.
             amax = tl.load(
@@ -125,12 +144,11 @@ def _ihc_pull_row(
             q = libdevice.nearbyint(x.to(tl.float32) * (127.0 / amax)).to(tl.int8)
             tl.store(OutQ + row * D + c, q, c < D)
             tl.store(OutS + row, amax / 127.0)
-        elif Q:
-            qsrc = src + 2 * CAPACITY * D
-            other = tl.load(qsrc + token * D + c, c < D, 0)
-            ss = tl.load((qsrc + CAPACITY * D).to(tl.pointer_type(tl.float32)) + token)
-            tl.store(OutQ + row * D + c, other, c < D)
-            tl.store(OutS + row, ss)
+        elif BF16:
+            tl.store(OutBF16 + row * D + c, values[j - 1], c < D)
+        else:
+            tl.store(OutQ + row * D + c, values[j - 1], c < D)
+            tl.store(OutS + row, scales[j - 1])
 
 
 @triton.jit

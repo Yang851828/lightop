@@ -9,10 +9,20 @@ namespace {
 // input is the O projection's registered pool, reused on the same stream.
 constexpr int kPostTiles = Splits / 4;
 constexpr int kPostBlocks = 6 * kPostTiles;
+constexpr int kMediumBlocks = 8 * kPostTiles;
 constexpr int kWideBlocks = 9 * kPostTiles;
 constexpr int kSignalBlocks =
     kWideBlocks <= aiter::kMaxBlocks ? kWideBlocks : kPostBlocks;
 static_assert(kPostTiles == 7 && kPostBlocks <= aiter::kMaxBlocks);
+
+// Modes 0 and 1 retain the original narrow and wide launch ABI.
+constexpr int post_block_limit(int mode) {
+  if (mode == 1)
+    return kSignalBlocks;
+  if (mode == 2 && kMediumBlocks <= kSignalBlocks)
+    return kMediumBlocks;
+  return kPostBlocks;
+}
 
 __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
     aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
@@ -40,6 +50,12 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
     __scoped_atomic_store_n(&signals.signals[peer]->start[signal_slot][rank], start,
                             __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
+  // Projection weights are rank-local. Overlap those independent reads
+  // with peer arrival, but keep IPC payload loads after the start barrier.
+  F4 w[8];
+#pragma unroll
+  for (int g = 0; g < 8; ++g)
+    w[g] = weight[g * D + off];
   const P *inputs[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i)
@@ -52,10 +68,6 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
     }
   }
   __syncthreads();
-  F4 w[8];
-#pragma unroll
-  for (int g = 0; g < 8; ++g)
-    w[g] = weight[g * D + off];
   // Fetch two independent rows together. Each 256-thread group keeps the
   // same peer order. The barrier after partial stores also protects cache
   // reuse on the next pair. All rows share one start and one end epoch.
@@ -128,13 +140,12 @@ extern "C" int lightop_ihc_ipc_post_max_blocks() { return aiter::kMaxBlocks; }
 extern "C" int lightop_ihc_ipc_post_rows(
     aiter::CustomAllreduce *comm, void *pool, const B4 *residual,
     const float *post, const F4 *weight, B4 *updated, float *partial,
-    float *squares, int rows, int wide, hipStream_t stream) {
+    float *squares, int rows, int grid_mode, hipStream_t stream) {
   if (rows < 1 || rows > INT32_MAX / (4 * D) || !comm ||
       comm->world_size_ != 4 || !comm->input_buffer.count(pool) || !residual ||
       !post || !weight || !updated || !partial || !squares)
     return hipErrorInvalidValue;
-  // The larger grid is enabled only by agreement of all IPC peers.
-  const int limit = wide ? kSignalBlocks : kPostBlocks;
+  const int limit = post_block_limit(grid_mode);
   const int blocks = rows * kPostTiles < limit ? rows * kPostTiles : limit;
   ipc_post_reduce_rows<<<blocks, 1024, 0, stream>>>(
       comm->get_buffer_RD(stream, pool), comm->sg_, comm->self_sg_, comm->rank_,

@@ -595,3 +595,82 @@ def test_ihc_post_reduce_fast_wave64_validation_and_cuda_graph() -> None:
     torch.testing.assert_close(u_g, u_e, rtol=0, atol=0)
     torch.testing.assert_close(p_g, p_e, rtol=0, atol=0)
     torch.testing.assert_close(s_g, s_e, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "hidden_dim,streams,rows",
+    [
+        (1024, 1, 64),
+        (2048, 2, 129),
+        (4096, 4, 300),
+    ],
+)
+def test_ihc_post_reduce_fast_wave64_generalized_widths_and_fallback(
+    hidden_dim: int, streams: int, rows: int
+) -> None:
+    """fast_wave64 supports arbitrary stream counts and hidden widths divisible by 1024."""
+    _require_gfx938()
+    torch.manual_seed(hidden_dim + streams * 17 + rows)
+    width = streams * hidden_dim
+    splits = width // 1024
+    hidden = torch.randn((rows, hidden_dim), device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn((rows, width), device="cuda", dtype=torch.bfloat16)
+    shared = torch.randn((rows, hidden_dim), device="cuda", dtype=torch.bfloat16)
+    post = torch.rand((rows, streams), device="cuda", dtype=torch.float32) * 2.0
+    weight = torch.randn((8, width), device="cuda", dtype=torch.float32)
+
+    # exact_tree remains locked to (7168, 4), while fast_wave64 accepts generalized shapes.
+    assert not can_use_ihc_post_reduce(
+        hidden, residual, post, weight, reduction_mode="exact_tree"
+    )
+    assert can_use_ihc_post_reduce(
+        hidden,
+        residual,
+        post,
+        weight,
+        soft_clamp_limit=50000.0,
+        shared=shared,
+        alpha=1.5,
+        reduction_mode="fast_wave64",
+    )
+
+    u_got, p_got, s_got = ihc_post_reduce(
+        hidden,
+        residual,
+        post,
+        weight,
+        soft_clamp_limit=50000.0,
+        shared=shared,
+        alpha=1.5,
+        reduction_mode="fast_wave64",
+    )
+    torch.cuda.synchronize()
+    assert u_got.shape == (rows, width)
+    assert p_got.shape == (rows, splits, 8)
+    assert s_got.shape == (rows, splits)
+
+    h_f = (shared.float() + 1.5 * hidden.float()).to(torch.bfloat16).float()
+    r_f = residual.view(rows, streams, hidden_dim).float()
+    val = (r_f + post.unsqueeze(-1) * h_f.unsqueeze(1)).to(torch.bfloat16)
+    val = (50000.0 * torch.tanh(val.float() / 50000.0)).to(torch.bfloat16)
+    u_ref = val.reshape(rows, width)
+    x_sp = u_ref.double().view(rows, splits, 1024)
+    w_sp = weight[:8].double().view(8, splits, 1024)
+    s_ref = (x_sp * x_sp).sum(dim=-1).float()
+    p_ref = torch.einsum("rsn,gsn->rsg", x_sp, w_sp).float()
+
+    torch.testing.assert_close(u_got, u_ref, rtol=0, atol=0)
+    torch.testing.assert_close(p_got, p_ref, rtol=1e-4, atol=2e-4)
+    torch.testing.assert_close(s_got, s_ref, rtol=1e-5, atol=2e-4)
+
+    # Non-divisible width must be rejected cleanly by fast_wave64.
+    bad_d = 1536
+    bad_h = torch.randn((16, bad_d), device="cuda", dtype=torch.bfloat16)
+    bad_r = torch.randn((16, 4 * bad_d), device="cuda", dtype=torch.bfloat16)
+    bad_p = torch.rand((16, 4), device="cuda", dtype=torch.float32)
+    bad_w = torch.randn((8, 4 * bad_d), device="cuda", dtype=torch.float32)
+    assert not can_use_ihc_post_reduce(
+        bad_h, bad_r, bad_p, bad_w, reduction_mode="fast_wave64"
+    )
+    with pytest.raises(ValueError):
+        ihc_post_reduce(bad_h, bad_r, bad_p, bad_w, reduction_mode="fast_wave64")

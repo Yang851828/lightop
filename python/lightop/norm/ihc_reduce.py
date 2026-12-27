@@ -27,6 +27,7 @@ IHC_POST_REDUCE_FAST_CAP_LIMIT = 50000.0
 IHC_POST_REDUCE_MODES = ("exact_tree", "fast_wave64")
 
 _MAX_LINEAR_INDEX = 2**31 - 1
+_MAX_GRID_X = 65535
 _FP32_MAX = 3.4028234663852886e38
 
 
@@ -118,7 +119,23 @@ def _launch_fn():
     fn_exact.argtypes = argtypes
     fn_exact.restype = ct.c_int
     fn_fast = lib.launch_ihc_post_reduce_fast_wave64
-    fn_fast.argtypes = argtypes
+    fn_fast.argtypes = [
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_int,  # rows
+        ct.c_int,  # hidden_dim
+        ct.c_int,  # streams
+        ct.c_float,
+        ct.c_float,
+        ct.c_int,
+        ct.c_void_p,
+    ]
     fn_fast.restype = ct.c_int
     _LAUNCH_FAST_FN = fn_fast
     return fn_exact
@@ -177,7 +194,8 @@ def can_use_ihc_post_reduce(
     ):
         return False
     dev = hidden.device
-    bf16_align = 16 if reduction_mode == "fast_wave64" else 8
+    is_fast = reduction_mode == "fast_wave64"
+    bf16_align = 16 if is_fast else 8
     if not (
         _valid_tensor_base(hidden, dev, torch.bfloat16, bf16_align)
         and _valid_tensor_base(residual, dev, torch.bfloat16, bf16_align)
@@ -187,12 +205,29 @@ def can_use_ihc_post_reduce(
         and residual.ndim == 2
         and post.ndim == 2
         and weight.ndim == 2
-        and hidden.shape[1] == IHC_POST_REDUCE_HIDDEN_DIM
-        and residual.shape == (hidden.shape[0], IHC_POST_REDUCE_WIDTH)
+    ):
+        return False
+    rows, hidden_dim = hidden.shape
+    streams = post.shape[1]
+    if is_fast:
+        if (
+            hidden_dim <= 0
+            or (hidden_dim % 1024) != 0
+            or streams <= 0
+            or (streams * (hidden_dim // 1024)) > _MAX_GRID_X
+        ):
+            return False
+        width = streams * hidden_dim
+    else:
+        if hidden_dim != IHC_POST_REDUCE_HIDDEN_DIM or streams != IHC_POST_REDUCE_STREAMS:
+            return False
+        width = IHC_POST_REDUCE_WIDTH
+    if not (
+        residual.shape == (rows, width)
         and residual.numel() <= _MAX_LINEAR_INDEX
-        and post.shape == (hidden.shape[0], IHC_POST_REDUCE_STREAMS)
+        and post.shape == (rows, streams)
         and weight.shape[0] >= 8
-        and weight.shape[1] == IHC_POST_REDUCE_WIDTH
+        and weight.shape[1] == width
         and _valid_finite_scalar(alpha, positive=False)
         and (
             soft_clamp_limit is None
@@ -254,9 +289,10 @@ def ihc_post_reduce(
         )
 
     rows = hidden.shape[0]
+    splits = residual.shape[1] // 1024
     updated = torch.empty_like(residual)
-    partial = post.new_empty((rows, IHC_POST_REDUCE_SPLITS, 8))
-    squares = post.new_empty((rows, IHC_POST_REDUCE_SPLITS))
+    partial = post.new_empty((rows, splits, 8))
+    squares = post.new_empty((rows, splits))
     if rows:
         if soft_clamp_limit is None:
             cap_mode = 0
@@ -265,23 +301,43 @@ def ihc_post_reduce(
             limit_val = float(soft_clamp_limit)
             cap_mode = 1 if limit_val == IHC_POST_REDUCE_FAST_CAP_LIMIT else 2
         with torch.cuda.device(hidden.device):
-            fn = _launch_fast_fn() if reduction_mode == "fast_wave64" else _launch_fn()
             stream = torch.cuda.current_stream(hidden.device).cuda_stream
-            status = fn(
-                hidden.data_ptr(),
-                residual.data_ptr(),
-                post.data_ptr(),
-                weight.data_ptr(),
-                0 if shared is None else shared.data_ptr(),
-                updated.data_ptr(),
-                partial.data_ptr(),
-                squares.data_ptr(),
-                rows,
-                float(alpha),
-                limit_val,
-                cap_mode,
-                stream,
-            )
+            if reduction_mode == "fast_wave64":
+                fn = _launch_fast_fn()
+                status = fn(
+                    hidden.data_ptr(),
+                    residual.data_ptr(),
+                    post.data_ptr(),
+                    weight.data_ptr(),
+                    0 if shared is None else shared.data_ptr(),
+                    updated.data_ptr(),
+                    partial.data_ptr(),
+                    squares.data_ptr(),
+                    rows,
+                    hidden.shape[1],
+                    post.shape[1],
+                    float(alpha),
+                    limit_val,
+                    cap_mode,
+                    stream,
+                )
+            else:
+                fn = _launch_fn()
+                status = fn(
+                    hidden.data_ptr(),
+                    residual.data_ptr(),
+                    post.data_ptr(),
+                    weight.data_ptr(),
+                    0 if shared is None else shared.data_ptr(),
+                    updated.data_ptr(),
+                    partial.data_ptr(),
+                    squares.data_ptr(),
+                    rows,
+                    float(alpha),
+                    limit_val,
+                    cap_mode,
+                    stream,
+                )
             if status != 0:
                 raise RuntimeError(
                     f"launch_ihc_post_reduce ({reduction_mode}) failed with HIP status {status}"

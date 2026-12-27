@@ -24,6 +24,16 @@ def _require_gfx938() -> None:
         pytest.skip("gfx938 GPU required")
 
 
+def _bf16_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+    assert torch.isfinite(a).all() and torch.isfinite(b).all()
+    au = a.view(torch.uint16).to(torch.int32)
+    bu = b.view(torch.uint16).to(torch.int32)
+    ai = torch.where((au & 0x8000) != 0, 0x8000 - au, au)
+    bi = torch.where((bu & 0x8000) != 0, 0x8000 - bu, bu)
+    return (ai - bi).abs()
+
+
 def _torch_ref(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -186,12 +196,21 @@ def test_causal_conv1d_varlen_bf16_matches_hcu_library_bit_exact(weight_dtype) -
         torch.testing.assert_close(gk, rk, rtol=0, atol=0)
         torch.testing.assert_close(gv, rv, rtol=0, atol=0)
     else:
-        # FP32 weights: BF16*FP32 FMA vs library accumulation order can differ
-        # by 1 BF16 ULP on <0.01% of elements near rounding midpoints.
+        # FP32 weights: BF16*FP32 FMA vs library accumulation order matches
+        # >=99.99% bit-for-bit, <= 1 BF16 ULP for all |ref| >= 1e-3, and
+        # <= 1e-5 abs error on near-zero cancellation elements (|ref| < 1e-3).
         for got, ref in ((gq, rq), (gk, rk), (gv, rv)):
-            exact_ratio = (got == ref).float().mean().item()
+            ulp = _bf16_ulp_diff(got, ref)
+            exact_ratio = (ulp == 0).float().mean().item()
             assert exact_ratio >= 0.9999, f"exact_ratio={exact_ratio:.6f}"
-            torch.testing.assert_close(got, ref, rtol=1.6e-2, atol=1e-4)
+            non_tiny = ref.abs() >= 1e-3
+            if non_tiny.any():
+                max_ulp = int(ulp[non_tiny].max().item())
+                assert max_ulp <= 1, f"max_ulp={max_ulp} for |ref|>=1e-3"
+            tiny = ~non_tiny
+            if tiny.any():
+                max_tiny_abs = (got[tiny].float() - ref[tiny].float()).abs().max().item()
+                assert max_tiny_abs <= 1e-5, f"max_tiny_abs={max_tiny_abs:.3e}"
 
 
 def test_causal_conv1d_varlen_bf16_validation_and_cuda_graph() -> None:
@@ -332,8 +351,11 @@ def test_causal_conv1d_rank_major_and_kda_helpers_bit_exact(
     ssm_ref = ssm.clone()
     ssm_ref[dst_s] = ssm_ref[src_s]
     ssm_got = ssm.clone()
-    assert can_use_copy_ssm_slots_inplace(ssm_got, src_s, dst_s)
-    copy_ssm_slots_inplace(ssm_got, src_s, dst_s)
+    assert not can_use_copy_ssm_slots_inplace(ssm_got, src_s, dst_s)
+    assert can_use_copy_ssm_slots_inplace(
+        ssm_got, src_s, dst_s, disjoint_verified=True
+    )
+    copy_ssm_slots_inplace(ssm_got, src_s, dst_s, disjoint_verified=True)
     torch.cuda.synchronize()
     torch.testing.assert_close(ssm_got, ssm_ref, rtol=0, atol=0)
 
@@ -342,6 +364,7 @@ def test_causal_conv1d_helpers_grid_and_overlap_validation() -> None:
     from lightop.attention import (
         can_use_copy_conv_track_states_bf16,
         can_use_copy_ssm_slots_inplace,
+        copy_ssm_slots_inplace,
     )
 
     _require_gfx938()
@@ -358,6 +381,31 @@ def test_causal_conv1d_helpers_grid_and_overlap_validation() -> None:
     dst = torch.tensor([0, 1], device=dev, dtype=torch.int32)
     assert not can_use_copy_conv_track_states_bf16(x, aliased_pool, track, dst)
 
+    # Metadata inconsistency: max_seq_len > out_tokens, or non-empty output with
+    # max_seq_len == 0 / num_seqs == 0 / num_seqs * max_seq_len < out_tokens.
+    x8 = torch.randn((8, 24), device=dev, dtype=torch.bfloat16)
+    w24 = torch.randn((24, 4), device=dev, dtype=torch.bfloat16)
+    qsl8 = torch.tensor([0, 8], device=dev, dtype=torch.int32)
+    assert not can_use_causal_conv1d_varlen_bf16(
+        x8, w24, None, None, qsl8, None, None, 8,
+        splits=(8, 8, 8), cp_size=2, cp_rows_per_rank=4, total_tokens=7,
+    )
+    assert not can_use_causal_conv1d_varlen_bf16(
+        x8, w24, None, None, qsl8, None, None, 0, splits=(8, 8, 8)
+    )
+    assert not can_use_causal_conv1d_varlen_bf16(
+        x8, w24, None, None, torch.tensor([0], device=dev, dtype=torch.int32), None, None, 8
+    )
+    assert not can_use_causal_conv1d_varlen_bf16(
+        x8, w24, None, None, qsl8, None, None, 4
+    )
+    # Empty batch (out_tokens == 0, max_seq_len == 0) is valid and returns empty tensors.
+    x0 = torch.empty((0, 24), device=dev, dtype=torch.bfloat16)
+    qsl0 = torch.tensor([0], device=dev, dtype=torch.int32)
+    assert can_use_causal_conv1d_varlen_bf16(x0, w24, None, None, qsl0, None, None, 0, splits=(8, 8, 8))
+    eq, ek, ev = causal_conv1d_varlen_bf16(x0, w24, None, None, qsl0, None, None, 0, splits=(8, 8, 8))
+    assert eq.shape == (0, 8) and ek.shape == (0, 8) and ev.shape == (0, 8)
+
     # Grid Y/Z overflow (> 65535) is rejected
     assert not can_use_causal_conv1d_varlen_bf16(
         x, w, None, pool, qsl, None, None, 65536 * 32
@@ -369,4 +417,94 @@ def test_causal_conv1d_helpers_grid_and_overlap_validation() -> None:
     assert not can_use_copy_conv_track_states_bf16(x, pool, huge_track, huge_dst)
     ssm = torch.randn((4, 16), device=dev, dtype=torch.float32)
     huge_idx = torch.zeros((65536,), device=dev, dtype=torch.int32)
-    assert not can_use_copy_ssm_slots_inplace(ssm, huge_idx, huge_idx)
+    assert not can_use_copy_ssm_slots_inplace(ssm, huge_idx, huge_idx, disjoint_verified=True)
+
+    # Swap and chain indices are rejected without disjoint_verified=True;
+    # single-pair copy is trivially disjoint and allowed by default.
+    swap_s = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+    swap_d = torch.tensor([1, 0], device=dev, dtype=torch.int32)
+    chain_d = torch.tensor([1, 2], device=dev, dtype=torch.int32)
+    assert not can_use_copy_ssm_slots_inplace(ssm, swap_s, swap_d)
+    assert not can_use_copy_ssm_slots_inplace(ssm, swap_s, chain_d)
+    with pytest.raises(ValueError):
+        copy_ssm_slots_inplace(ssm, swap_s, swap_d)
+    one_s = torch.tensor([0], device=dev, dtype=torch.int32)
+    one_d = torch.tensor([2], device=dev, dtype=torch.int32)
+    assert can_use_copy_ssm_slots_inplace(ssm, one_s, one_d)
+    ssm_one = ssm.clone()
+    copy_ssm_slots_inplace(ssm_one, one_s, one_d)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(ssm_one[2], ssm[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+def test_causal_conv1d_and_state_copy_pool_bounds_guard(idx_dtype: torch.dtype) -> None:
+    """Out-of-range indices (positive >= cap, int64 > 2^31, negative sentinels)
+    must never corrupt guard slots outside the pool view."""
+    from lightop.attention import (
+        copy_conv_track_states_bf16,
+        copy_ssm_slots_inplace,
+    )
+
+    _require_gfx938()
+    dev = torch.device("cuda:0")
+    torch.manual_seed(303)
+    C = 64
+    big_oob = (1 << 33) + 1 if idx_dtype == torch.int64 else 1000
+
+    # 1. causal_conv1d_varlen_bf16: guard region around 4-slot conv_pool view
+    #    plus inconsistent qsl tail (> out_tokens) clamped safely on device.
+    pool_backing = torch.full((10, 3, C), -7.5, device=dev, dtype=torch.bfloat16)
+    pool_view = pool_backing[2:6]  # 4 valid slots [0..3]; guard [0:2] & [6:10]
+    pool_view.copy_(torch.randn((4, 3, C), device=dev, dtype=torch.bfloat16))
+    x = torch.randn((8, C), device=dev, dtype=torch.bfloat16)
+    w = torch.randn((C, 4), device=dev, dtype=torch.bfloat16)
+    qsl = torch.tensor([0, 3, 5, 7, 11], device=dev, dtype=torch.int32)
+    cidx = torch.tensor([1, 4, -1, big_oob], device=dev, dtype=idx_dtype)
+    hi = torch.tensor([True, True, True, True], device=dev, dtype=torch.bool)
+    out = causal_conv1d_varlen_bf16(
+        x, w, None, pool_view, qsl, cidx, hi, 7, total_tokens=7
+    )
+    torch.cuda.synchronize()
+    assert out.shape == (7, C)
+    assert torch.equal(pool_backing[:2], torch.full((2, 3, C), -7.5, device=dev, dtype=torch.bfloat16))
+    assert torch.equal(pool_backing[6:], torch.full((4, 3, C), -7.5, device=dev, dtype=torch.bfloat16))
+    # Valid slot 1 was updated with x[0:3]
+    torch.testing.assert_close(pool_view[1], x[:3], rtol=0, atol=0)
+
+    # 2. copy_conv_track_states_bf16: guard pool + out-of-range track/slot indices
+    track_backing = torch.full((10, 3, C), 3.25, device=dev, dtype=torch.bfloat16)
+    track_view = track_backing[2:6]
+    track_orig = track_view.clone()
+    track_idx = torch.tensor(
+        [[0, 1, 2], [0, 8, 1], [0, big_oob, 2], [-1, 1, 2]],
+        device=dev,
+        dtype=idx_dtype,
+    )
+    dst_slots = torch.tensor([2, 0, 4, big_oob], device=dev, dtype=idx_dtype)
+    copy_conv_track_states_bf16(x, track_view, track_idx, dst_slots)
+    torch.cuda.synchronize()
+    assert torch.equal(track_backing[:2], torch.full((2, 3, C), 3.25, device=dev, dtype=torch.bfloat16))
+    assert torch.equal(track_backing[6:], torch.full((4, 3, C), 3.25, device=dev, dtype=torch.bfloat16))
+    torch.testing.assert_close(track_view[2], x[:3], rtol=0, atol=0)
+    # Row 1: tap 0 (tok=0) and tap 2 (tok=1) valid, tap 1 (tok=8 == in_rows) skipped!
+    torch.testing.assert_close(track_view[0, 0], x[0], rtol=0, atol=0)
+    torch.testing.assert_close(track_view[0, 1], track_orig[0, 1], rtol=0, atol=0)
+    torch.testing.assert_close(track_view[0, 2], x[1], rtol=0, atol=0)
+    torch.testing.assert_close(track_view[1], track_orig[1], rtol=0, atol=0)
+    torch.testing.assert_close(track_view[3], track_orig[3], rtol=0, atol=0)
+
+    # 3. copy_ssm_slots_inplace: guard slots outside 4-slot view stay intact
+    ssm_backing = torch.full((10, 32), -9.0, device=dev, dtype=torch.float32)
+    ssm_view = ssm_backing[2:6]
+    ssm_view.copy_(torch.randn((4, 32), device=dev, dtype=torch.float32))
+    ssm_orig = ssm_view.clone()
+    src_idx = torch.tensor([0, 4, -1, big_oob], device=dev, dtype=idx_dtype)
+    dst_idx = torch.tensor([3, 1, 2, 4], device=dev, dtype=idx_dtype)
+    copy_ssm_slots_inplace(ssm_view, src_idx, dst_idx, disjoint_verified=True)
+    torch.cuda.synchronize()
+    assert torch.equal(ssm_backing[:2], torch.full((2, 32), -9.0, device=dev, dtype=torch.float32))
+    assert torch.equal(ssm_backing[6:], torch.full((4, 32), -9.0, device=dev, dtype=torch.float32))
+    torch.testing.assert_close(ssm_view[3], ssm_orig[0], rtol=0, atol=0)
+    torch.testing.assert_close(ssm_view[1], ssm_orig[1], rtol=0, atol=0)
+    torch.testing.assert_close(ssm_view[2], ssm_orig[2], rtol=0, atol=0)

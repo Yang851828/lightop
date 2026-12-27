@@ -167,6 +167,9 @@ def _launch_fn():
         ct.c_int,     # q_u4
         ct.c_int,     # k_u4
         ct.c_int,     # v_u4
+        ct.c_int,     # out_tokens
+        ct.c_int64,   # in_rows
+        ct.c_int64,   # pool_num_slots
         ct.c_int64,   # x_row_u4
         ct.c_int,     # w_row_stride
         ct.c_int64,   # pool_slot_u4
@@ -213,6 +216,8 @@ def _launch_fn():
         ct.c_void_p,  # track_idx
         ct.c_void_p,  # dst_slots
         ct.c_int,     # C_u4
+        ct.c_int64,   # in_rows
+        ct.c_int64,   # pool_num_slots
         ct.c_int64,   # x_row_u4
         ct.c_int64,   # pool_slot_u4
         ct.c_int64,   # pool_tap_u4
@@ -232,9 +237,10 @@ def _launch_fn():
         ct.c_void_p,  # ssm_states
         ct.c_void_p,  # src_idx
         ct.c_void_p,  # dst_idx
+        ct.c_int64,   # pool_num_slots
         ct.c_int64,   # slot_u4
         ct.c_int64,   # slot_stride_u4
-        ct.c_int,     # num_slots
+        ct.c_int,     # num_pairs
         ct.c_int,     # src_is_int64
         ct.c_int,     # dst_is_int64
         ct.c_void_p,  # stream
@@ -351,7 +357,12 @@ def can_use_causal_conv1d_varlen_bf16(
         and x.stride(0) >= x.shape[1]
     ):
         return False
-    if _validate_cp_layout(x.shape[0], cp_size, cp_rows_per_rank, total_tokens) is None:
+    out_tokens = _validate_cp_layout(
+        x.shape[0], cp_size, cp_rows_per_rank, total_tokens
+    )
+    if out_tokens is None:
+        return False
+    if max_seq_len > out_tokens:
         return False
     channels = x.shape[1]
     if splits is not None and _parse_splits(splits, channels) is None:
@@ -383,6 +394,10 @@ def can_use_causal_conv1d_varlen_bf16(
         return False
     num_seqs = query_start_loc.shape[0] - 1
     if num_seqs > _MAX_GRID_YZ:
+        return False
+    if out_tokens > 0 and (
+        num_seqs == 0 or max_seq_len == 0 or num_seqs * max_seq_len < out_tokens
+    ):
         return False
     if conv_pool is not None:
         if not (
@@ -443,12 +458,21 @@ def causal_conv1d_varlen_bf16(
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Run fused channel-last varlen BF16 causal_conv1d (width=4) on gfx938.
 
+    Caller contract (verified without GPU sync on the hot path):
+    - ``query_start_loc`` is a monotonically non-decreasing int32 prefix sum
+      from ``0`` to ``out_tokens`` (``x.shape[0]`` or ``total_tokens``),
+      covering all ``out_tokens`` output rows;
+    - ``max_seq_len`` covers ``max(query_start_loc[1:] - query_start_loc[:-1])``
+      and satisfies ``0 <= max_seq_len <= out_tokens``.
+    - Device kernels additionally clamp/guard all reads and writes against
+      ``out_tokens``, ``x.shape[0]``, and ``conv_pool.shape[0]``.
+
     Supports BF16 and FP32 conv weights/bias, token-order or CP rank-major
     input (``cp_size > 1``), updates ``conv_pool`` in-place at
-    ``cache_indices[:num_seqs]`` (skipping negative slots), and returns either
-    a contiguous ``[out_tokens, C]`` tensor (when ``splits is None``) or a
-    3-tuple of contiguous ``([out_tokens, q_dim], [out_tokens, k_dim],
-    [out_tokens, v_dim])`` tensors.
+    ``cache_indices[:num_seqs]`` (skipping negative or out-of-range slots),
+    and returns either a contiguous ``[out_tokens, C]`` tensor (when
+    ``splits is None``) or a 3-tuple of contiguous ``([out_tokens, q_dim],
+    [out_tokens, k_dim], [out_tokens, v_dim])`` tensors.
     """
     if not can_use_causal_conv1d_varlen_bf16(
         x,
@@ -503,6 +527,7 @@ def causal_conv1d_varlen_bf16(
         w_row_stride = weight.stride(0)
         pool_slot_u4 = (conv_pool.stride(0) // 8) if conv_pool is not None else 0
         pool_tap_u4 = (conv_pool.stride(1) // 8) if conv_pool is not None else 0
+        pool_num_slots = conv_pool.shape[0] if conv_pool is not None else 0
         cp_s = int(cp_size)
         cp_sh = _cp_shift(cp_s)
         cp_rpr = int(cp_rows_per_rank) if cp_s > 1 else 0
@@ -524,6 +549,9 @@ def causal_conv1d_varlen_bf16(
                 q_u4,
                 k_u4,
                 v_u4,
+                int(out_tokens),
+                int(x.shape[0]),
+                int(pool_num_slots),
                 x_row_u4,
                 w_row_stride,
                 pool_slot_u4,
@@ -751,6 +779,8 @@ def copy_conv_track_states_bf16(
             track_conv_indices.data_ptr(),
             conv_states_mask_indices.data_ptr(),
             x.shape[1] // 8,
+            int(x.shape[0]),
+            int(conv_pool.shape[0]),
             x.stride(0) // 8,
             conv_pool.stride(0) // 8,
             conv_pool.stride(1) // 8,
@@ -773,7 +803,11 @@ def can_use_copy_ssm_slots_inplace(
     ssm_states: torch.Tensor,
     src_indices: torch.Tensor,
     dst_indices: torch.Tensor,
+    *,
+    disjoint_verified: bool = False,
 ) -> bool:
+    if not isinstance(disjoint_verified, bool):
+        return False
     if not (
         isinstance(ssm_states, torch.Tensor)
         and ssm_states.is_cuda
@@ -792,6 +826,11 @@ def can_use_copy_ssm_slots_inplace(
         and src_indices.shape[0] == dst_indices.shape[0]
         and src_indices.shape[0] <= _MAX_GRID_YZ
     ):
+        return False
+    # Single-pass in-place slot copies are safe for <= 1 pair unconditionally,
+    # and for > 1 pairs only when the caller certifies on host that all active
+    # destinations are unique and disjoint from active sources.
+    if src_indices.shape[0] > 1 and not disjoint_verified:
         return False
     # Inner slice ssm_states[0] must be contiguous and 16-byte aligned.
     shape = ssm_states.shape
@@ -821,15 +860,25 @@ def copy_ssm_slots_inplace(
     ssm_states: torch.Tensor,
     src_indices: torch.Tensor,
     dst_indices: torch.Tensor,
+    *,
+    disjoint_verified: bool = False,
 ) -> None:
-    """Copy disjoint slots ``ssm_states[dst] = ssm_states[src]`` in one 128-bit pass."""
-    if not can_use_copy_ssm_slots_inplace(ssm_states, src_indices, dst_indices):
+    """Copy disjoint slots ``ssm_states[dst] = ssm_states[src]`` in one 128-bit pass.
+
+    When copying more than one pair, callers must certify ``disjoint_verified=True``
+    (unique active destinations disjoint from active sources) at index-generation
+    time so no per-layer GPU synchronization is needed.
+    """
+    if not can_use_copy_ssm_slots_inplace(
+        ssm_states, src_indices, dst_indices, disjoint_verified=disjoint_verified
+    ):
         raise ValueError(
             "copy_ssm_slots_inplace requires 16B-aligned contiguous-slot "
-            "ssm_states and matching 1D int32/int64 src/dst indices on gfx938"
+            "ssm_states, matching 1D int32/int64 src/dst indices, and "
+            "disjoint_verified=True for >1 pair on gfx938"
         )
-    num_slots = src_indices.shape[0]
-    if num_slots == 0:
+    num_pairs = src_indices.shape[0]
+    if num_pairs == 0:
         return
     elem_bytes = ssm_states.element_size()
     slot_elems = ssm_states.numel() // ssm_states.shape[0]
@@ -842,9 +891,10 @@ def copy_ssm_slots_inplace(
             ssm_states.data_ptr(),
             src_indices.data_ptr(),
             dst_indices.data_ptr(),
+            int(ssm_states.shape[0]),
             slot_u4,
             slot_stride_u4,
-            int(num_slots),
+            int(num_pairs),
             1 if src_indices.dtype == torch.int64 else 0,
             1 if dst_indices.dtype == torch.int64 else 0,
             stream,

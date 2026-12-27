@@ -105,8 +105,19 @@ class TestGateTable(unittest.TestCase):
                 counts.random_(0, 38)
                 if j < 6:
                     counts.fill_((0, 1, 15, 16, 17, 37)[j])
+                if j == 5:
+                    # One finite gate at each end of every 512-column wave.
+                    # The next row stays all-NaN across the same replay.
+                    x[0, :13, :3072].view(torch.int16).fill_(0x7FA1)
+                    x[0, :13, 3072:].fill_(1)
+                    for wave in range(6):
+                        x[0, 2 * wave, 512 * wave] = 1
+                        x[0, 2 * wave + 1, 512 * wave + 511] = 1
                 cold.replay()
                 warm.replay()
+                if j == 5:
+                    self.assertTrue((s[0, :12] > 0).all().item())
+                    self.assertTrue(torch.isnan(s[0, 12]).item())
                 live = rows < counts[:, None]
                 valid = rows < (counts[:, None] + 15) // 16 * 16
                 self.assertTrue(torch.equal(q[live], q0[live]))

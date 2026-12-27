@@ -14,11 +14,10 @@ __global__ void init_masked_gate(float *gate_values) {
 // Each wave independently maps a compact index to the same expert and row.
 // Only valid rows run the activation, including when routing is very skewed.
 template <bool LookupGate>
-__global__
-__launch_bounds__(Threads) void masked_swiglu(const B8 *x, Q8 *q, float *scales,
-                                              const int *counts, int experts,
-                                              int capacity, int nan_column,
-                                              const float *gate_values) {
+__global__ __launch_bounds__(LookupGate ? LookupThreads : Threads)
+void masked_swiglu(const B8 *x, Q8 *q, float *scales, const int *counts,
+                   int experts, int capacity, int nan_column,
+                   const float *gate_values) {
   const int lane = threadIdx.x % 64, block = blockIdx.x;
   const int n = lane < experts ? min(capacity, max(0, counts[lane])) : 0;
   if (block < experts && threadIdx.x < 16) {
@@ -43,7 +42,9 @@ __launch_bounds__(Threads) void masked_swiglu(const B8 *x, Q8 *q, float *scales,
         sum - n, __builtin_amdgcn_readfirstlane(expert));
     swiglu_row<true, LookupGate>(expert * capacity + i - start, x, q, scales,
                                   nan_column, gate_values);
-    __syncthreads(); // finish all reads of maxima before reusing LDS
+    // Wait before reusing the row maxima, only when this CTA has more work.
+    if (i + gridDim.x < total)
+      __syncthreads();
   }
 }
 } // namespace
@@ -66,7 +67,7 @@ extern "C" int lightop_swiglu_masked_lut(
     const B8 *x, Q8 *q, float *scales, const int *counts, int experts,
     int capacity, int nan_column, int blocks, const float *gate_values,
     hipStream_t stream) {
-  masked_swiglu<true><<<blocks, Threads, 0, stream>>>(
+  masked_swiglu<true><<<blocks, LookupThreads, 0, stream>>>(
       x, q, scales, counts, experts, capacity, nan_column, gate_values);
   return hipGetLastError();
 }

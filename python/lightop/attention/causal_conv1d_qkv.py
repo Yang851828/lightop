@@ -28,6 +28,9 @@ import torch
 
 CAUSAL_CONV1D_WIDTH = 4
 CAUSAL_CONV1D_ACTIVATIONS = (None, "none", "silu", "swish")
+_MAX_INT32 = 2**31 - 1
+_MAX_GRID_YZ = 65535
+_CONV_T_TILE = 32
 
 _LAUNCH_REORDER_GATES_FN = None
 _LAUNCH_COPY_CONV_TRACK_FN = None
@@ -84,6 +87,36 @@ def _valid_tensor(
     elif dtype is not None and t.dtype != dtype:
         return False
     return align <= 1 or (t.data_ptr() % align == 0)
+
+
+def _valid_index_tensor(t, device: torch.device) -> bool:
+    if not _valid_tensor(t, device, (torch.int32, torch.int64), 4):
+        return False
+    return t.dtype != torch.int64 or (t.data_ptr() % 8 == 0)
+
+
+def _tensor_byte_span(t: torch.Tensor):
+    if t.numel() == 0:
+        return None
+    elem = t.element_size()
+    base = t.data_ptr()
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        span = (size - 1) * stride
+        if span < 0:
+            min_off += span
+        else:
+            max_off += span
+    return base + min_off * elem, base + (max_off + 1) * elem
+
+
+def _byte_ranges_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    span_a = _tensor_byte_span(a)
+    span_b = _tensor_byte_span(b)
+    if span_a is None or span_b is None:
+        return False
+    return span_a[0] < span_b[1] and span_b[0] < span_a[1]
 
 
 @functools.cache
@@ -293,7 +326,12 @@ def can_use_causal_conv1d_varlen_bf16(
 ) -> bool:
     if activation not in CAUSAL_CONV1D_ACTIVATIONS:
         return False
-    if isinstance(max_seq_len, bool) or not isinstance(max_seq_len, int) or max_seq_len < 0:
+    if (
+        isinstance(max_seq_len, bool)
+        or not isinstance(max_seq_len, int)
+        or max_seq_len < 0
+        or (max_seq_len + _CONV_T_TILE - 1) // _CONV_T_TILE > _MAX_GRID_YZ
+    ):
         return False
     if not (
         isinstance(x, torch.Tensor)
@@ -305,7 +343,8 @@ def can_use_causal_conv1d_varlen_bf16(
     if not (
         _valid_tensor(x, dev, torch.bfloat16, 16, require_contiguous=False)
         and x.ndim == 2
-        and x.shape[1] > 0
+        and x.shape[0] <= _MAX_INT32
+        and 0 < x.shape[1] <= _MAX_INT32
         and (x.shape[1] % 8) == 0
         and x.stride(1) == 1
         and (x.stride(0) % 8) == 0
@@ -328,11 +367,12 @@ def can_use_causal_conv1d_varlen_bf16(
         and weight.ndim == 2
         and weight.shape == (channels, CAUSAL_CONV1D_WIDTH)
         and weight.stride(1) == 1
-        and weight.stride(0) >= CAUSAL_CONV1D_WIDTH
+        and CAUSAL_CONV1D_WIDTH <= weight.stride(0) <= _MAX_INT32
     ):
         return False
+    bias_align = 4 if weight.dtype == torch.float32 else 2
     if bias is not None and not (
-        _valid_tensor(bias, dev, weight.dtype, 2) and bias.shape == (channels,)
+        _valid_tensor(bias, dev, weight.dtype, bias_align) and bias.shape == (channels,)
     ):
         return False
     if not (
@@ -342,6 +382,8 @@ def can_use_causal_conv1d_varlen_bf16(
     ):
         return False
     num_seqs = query_start_loc.shape[0] - 1
+    if num_seqs > _MAX_GRID_YZ:
+        return False
     if conv_pool is not None:
         if not (
             _valid_tensor(
@@ -355,11 +397,12 @@ def can_use_causal_conv1d_varlen_bf16(
             and (conv_pool.stride(0) % 8) == 0
             and conv_pool.stride(1) >= channels
             and conv_pool.stride(0) >= (CAUSAL_CONV1D_WIDTH - 1) * conv_pool.stride(1)
+            and not _byte_ranges_overlap(x, conv_pool)
         ):
             return False
     if cache_indices is not None:
         if not (
-            _valid_tensor(cache_indices, dev, (torch.int32, torch.int64), 4)
+            _valid_index_tensor(cache_indices, dev)
             and cache_indices.ndim == 1
             and cache_indices.shape[0] >= num_seqs
         ):
@@ -553,7 +596,12 @@ def can_use_cp_reorder_kda_gates_bf16(
     ):
         return False
     padded_rows = fa.shape[0]
-    if total_tokens > padded_rows or (padded_rows % cp_size) != 0:
+    if (
+        padded_rows > _MAX_INT32
+        or total_tokens > _MAX_INT32 - 15
+        or total_tokens > padded_rows
+        or (padded_rows % cp_size) != 0
+    ):
         return False
     if torch.is_grad_enabled() and any(t.requires_grad for t in (fa, ga, beta)):
         return False
@@ -627,7 +675,8 @@ def can_use_copy_conv_track_states_bf16(
     if not (
         _valid_tensor(x, dev, torch.bfloat16, 16, require_contiguous=False)
         and x.ndim == 2
-        and x.shape[1] > 0
+        and x.shape[0] <= _MAX_INT32
+        and 0 < x.shape[1] <= _MAX_INT32
         and (x.shape[1] % 8) == 0
         and x.stride(1) == 1
         and (x.stride(0) % 8) == 0
@@ -647,13 +696,15 @@ def can_use_copy_conv_track_states_bf16(
         and (conv_pool.stride(0) % 8) == 0
         and conv_pool.stride(1) >= channels
         and conv_pool.stride(0) >= conv_pool.shape[1] * conv_pool.stride(1)
+        and not _byte_ranges_overlap(x, conv_pool)
     ):
         return False
     if not (
-        _valid_tensor(track_conv_indices, dev, (torch.int32, torch.int64), 4)
+        _valid_index_tensor(track_conv_indices, dev)
         and track_conv_indices.ndim == 2
         and track_conv_indices.shape[1] == conv_pool.shape[1]
-        and _valid_tensor(conv_states_mask_indices, dev, (torch.int32, torch.int64), 4)
+        and track_conv_indices.shape[0] * track_conv_indices.shape[1] <= _MAX_GRID_YZ
+        and _valid_index_tensor(conv_states_mask_indices, dev)
         and conv_states_mask_indices.ndim == 1
         and conv_states_mask_indices.shape[0] == track_conv_indices.shape[0]
     ):
@@ -734,11 +785,12 @@ def can_use_copy_ssm_slots_inplace(
         _valid_tensor(ssm_states, dev, None, 16, require_contiguous=False)
         and ssm_states.ndim >= 2
         and ssm_states.shape[0] > 0
-        and _valid_tensor(src_indices, dev, (torch.int32, torch.int64), 4)
-        and _valid_tensor(dst_indices, dev, (torch.int32, torch.int64), 4)
+        and _valid_index_tensor(src_indices, dev)
+        and _valid_index_tensor(dst_indices, dev)
         and src_indices.ndim == 1
         and dst_indices.ndim == 1
         and src_indices.shape[0] == dst_indices.shape[0]
+        and src_indices.shape[0] <= _MAX_GRID_YZ
     ):
         return False
     # Inner slice ssm_states[0] must be contiguous and 16-byte aligned.

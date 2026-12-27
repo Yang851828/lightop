@@ -336,3 +336,37 @@ def test_causal_conv1d_rank_major_and_kda_helpers_bit_exact(
     copy_ssm_slots_inplace(ssm_got, src_s, dst_s)
     torch.cuda.synchronize()
     torch.testing.assert_close(ssm_got, ssm_ref, rtol=0, atol=0)
+
+
+def test_causal_conv1d_helpers_grid_and_overlap_validation() -> None:
+    from lightop.attention import (
+        can_use_copy_conv_track_states_bf16,
+        can_use_copy_ssm_slots_inplace,
+    )
+
+    _require_gfx938()
+    dev = torch.device("cuda:0")
+    x = torch.randn((32, 64), device=dev, dtype=torch.bfloat16)
+    w = torch.randn((64, 4), device=dev, dtype=torch.float32)
+    qsl = torch.tensor([0, 32], device=dev, dtype=torch.int32)
+    pool = torch.randn((4, 3, 64), device=dev, dtype=torch.bfloat16)
+
+    # Overlap between x and conv_pool is rejected
+    aliased_pool = x[:12].view(4, 3, 64)
+    assert not can_use_causal_conv1d_varlen_bf16(x, w, None, aliased_pool, qsl, None, None, 32)
+    track = torch.zeros((2, 3), device=dev, dtype=torch.int32)
+    dst = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+    assert not can_use_copy_conv_track_states_bf16(x, aliased_pool, track, dst)
+
+    # Grid Y/Z overflow (> 65535) is rejected
+    assert not can_use_causal_conv1d_varlen_bf16(
+        x, w, None, pool, qsl, None, None, 65536 * 32
+    )
+    huge_qsl = torch.zeros((65537,), device=dev, dtype=torch.int32)
+    assert not can_use_causal_conv1d_varlen_bf16(x, w, None, pool, huge_qsl, None, None, 32)
+    huge_track = torch.zeros((22000, 3), device=dev, dtype=torch.int32)
+    huge_dst = torch.zeros((22000,), device=dev, dtype=torch.int32)
+    assert not can_use_copy_conv_track_states_bf16(x, pool, huge_track, huge_dst)
+    ssm = torch.randn((4, 16), device=dev, dtype=torch.float32)
+    huge_idx = torch.zeros((65536,), device=dev, dtype=torch.int32)
+    assert not can_use_copy_ssm_slots_inplace(ssm, huge_idx, huge_idx)

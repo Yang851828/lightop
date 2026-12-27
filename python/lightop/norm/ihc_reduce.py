@@ -260,13 +260,16 @@ def ihc_post_reduce(
     alpha: float = 1.0,
     reduction_mode: str = "exact_tree",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return ``(updated [rows, 28672] bf16, partial [rows, 28, 8] fp32, squares [rows, 28] fp32)``.
+    """Return ``(updated [rows, W] bf16, partial [rows, splits, 8] fp32, squares [rows, splits] fp32)``.
 
-    ``reduction_mode="exact_tree"`` (default) matches the 1024-column split
-    Triton reference reduction tree bit-for-bit. ``reduction_mode="fast_wave64"``
-    uses a single-wave64 zero-LDS contiguous 128-bit kernel (~1.4x faster on
-    large batches) that keeps ``updated`` bit-exact and computes FP32
-    ``partial``/``squares`` via pure-DPP wave64 reductions.
+    - ``reduction_mode="exact_tree"`` (default): fixed ``D=7168``, ``S=4``
+      (``W=28672``, ``splits=28``), matching the 1024-column split Triton
+      reference reduction tree bit-for-bit.
+    - ``reduction_mode="fast_wave64"``: single-wave64 zero-LDS contiguous
+      128-bit kernel supporting any ``D > 0`` divisible by 1024 and ``S >= 1``
+      (``W = S * D``, ``splits = W // 1024 <= 65535``); keeps ``updated``
+      bit-exact and computes FP32 ``partial``/``squares`` via pure-DPP wave64
+      reductions.
     """
     if not can_use_ihc_post_reduce(
         hidden,
@@ -280,12 +283,17 @@ def ihc_post_reduce(
     ):
         raise ValueError(
             "ihc_post_reduce requires contiguous aligned tensors on one gfx938 "
-            f"device with hidden [rows, {IHC_POST_REDUCE_HIDDEN_DIM}] bf16, "
-            f"residual [rows, {IHC_POST_REDUCE_WIDTH}] bf16 (numel <= 2^31-1), "
-            f"post [rows, {IHC_POST_REDUCE_STREAMS}] fp32, "
-            f"weight [>=8, {IHC_POST_REDUCE_WIDTH}] fp32 (16B aligned), "
-            "optional matching bf16 shared tensor, finite alpha, optional "
-            f"finite positive soft_clamp_limit, and reduction_mode in {IHC_POST_REDUCE_MODES}"
+            "device: for reduction_mode='exact_tree', hidden "
+            f"[rows, {IHC_POST_REDUCE_HIDDEN_DIM}] bf16 (8B aligned), residual "
+            f"[rows, {IHC_POST_REDUCE_WIDTH}] bf16, post "
+            f"[rows, {IHC_POST_REDUCE_STREAMS}] fp32, weight "
+            f"[>=8, {IHC_POST_REDUCE_WIDTH}] fp32 (16B aligned); for "
+            "reduction_mode='fast_wave64', hidden [rows, D] bf16 (16B aligned, "
+            "D > 0 and D % 1024 == 0), post [rows, S] fp32 (S >= 1), residual "
+            "[rows, W] bf16 (16B aligned, W = S * D, splits = W // 1024 <= 65535, "
+            "numel <= 2^31-1), weight [>=8, W] fp32 (16B aligned); plus optional "
+            "matching bf16 shared tensor, finite alpha, optional finite positive "
+            f"soft_clamp_limit, and reduction_mode in {IHC_POST_REDUCE_MODES}"
         )
 
     rows = hidden.shape[0]

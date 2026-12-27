@@ -56,16 +56,37 @@ __device__ __forceinline__ int64_t load_idx(const IdxT *p, int i) {
 
 __device__ __forceinline__ int64_t map_cp_row(int64_t tok, int cp_size,
                                               int cp_shift,
-                                              int cp_rows_per_rank) {
+                                              int cp_rows_per_rank,
+                                              int cp_chunks = 1,
+                                              int cp_block_shift = -1) {
+  if (tok < 0) {
+    return -1;
+  }
   if (cp_size <= 1) {
     return tok;
   }
-  if (cp_shift >= 0) {
-    const int64_t r = tok & ((int64_t{1} << cp_shift) - 1);
-    const int64_t q = tok >> cp_shift;
-    return r * cp_rows_per_rank + q;
+  int64_t base = 0;
+  int64_t local_tok = tok;
+  if (cp_chunks > 1) {
+    if (cp_block_shift >= 0) {
+      const int64_t chunk_id = local_tok >> cp_block_shift;
+      base = chunk_id << cp_block_shift;
+      local_tok = local_tok & ((int64_t{1} << cp_block_shift) - 1);
+    } else {
+      const int64_t block =
+          static_cast<int64_t>(cp_size) * static_cast<int64_t>(cp_rows_per_rank);
+      const int64_t chunk_id = local_tok / block;
+      base = chunk_id * block;
+      local_tok = local_tok - base;
+    }
   }
-  return (tok % cp_size) * cp_rows_per_rank + (tok / cp_size);
+  if (cp_shift >= 0) {
+    const int64_t r = local_tok & ((int64_t{1} << cp_shift) - 1);
+    const int64_t q = local_tok >> cp_shift;
+    return base + r * cp_rows_per_rank + q;
+  }
+  return base + (local_tok % cp_size) * cp_rows_per_rank +
+         (local_tok / cp_size);
 }
 
 template <typename VecT>
@@ -88,7 +109,8 @@ __global__ __launch_bounds__(64, 4) void causal_conv1d_varlen_w4_bf16w_kernel(
     U4 *__restrict__ out_k, U4 *__restrict__ out_v, int C_u4, int q_u4,
     int k_u4, int v_u4, int out_tokens, int64_t in_rows, int64_t pool_num_slots,
     int64_t x_row_u4, int w_row_stride, int64_t pool_slot_u4,
-    int64_t pool_tap_u4, int cp_size, int cp_shift, int cp_rows_per_rank) {
+    int64_t pool_tap_u4, int cp_size, int cp_shift, int cp_rows_per_rank,
+    int cp_chunks, int cp_block_shift) {
   const int c_u4 = blockIdx.x * 64 + threadIdx.x;
   if (c_u4 >= C_u4) {
     return;
@@ -152,9 +174,12 @@ __global__ __launch_bounds__(64, 4) void causal_conv1d_varlen_w4_bf16w_kernel(
     }
   } else {
     const int64_t base_t = static_cast<int64_t>(seq_start) + t0;
-    const int64_t r3 = map_cp_row(base_t - 3, cp_size, cp_shift, cp_rows_per_rank);
-    const int64_t r2 = map_cp_row(base_t - 2, cp_size, cp_shift, cp_rows_per_rank);
-    const int64_t r1 = map_cp_row(base_t - 1, cp_size, cp_shift, cp_rows_per_rank);
+    const int64_t r3 = map_cp_row(base_t - 3, cp_size, cp_shift,
+                                  cp_rows_per_rank, cp_chunks, cp_block_shift);
+    const int64_t r2 = map_cp_row(base_t - 2, cp_size, cp_shift,
+                                  cp_rows_per_rank, cp_chunks, cp_block_shift);
+    const int64_t r1 = map_cp_row(base_t - 1, cp_size, cp_shift,
+                                  cp_rows_per_rank, cp_chunks, cp_block_shift);
     xm3 = load_row_safe(x, r3, in_rows, x_row_u4, c_u4);
     xm2 = load_row_safe(x, r2, in_rows, x_row_u4, c_u4);
     xm1 = load_row_safe(x, r1, in_rows, x_row_u4, c_u4);
@@ -163,7 +188,8 @@ __global__ __launch_bounds__(64, 4) void causal_conv1d_varlen_w4_bf16w_kernel(
   for (int t = t0; t < t1; ++t) {
     const int tok_i = seq_start + t;
     const int64_t src_row =
-        map_cp_row(static_cast<int64_t>(tok_i), cp_size, cp_shift, cp_rows_per_rank);
+        map_cp_row(static_cast<int64_t>(tok_i), cp_size, cp_shift,
+                   cp_rows_per_rank, cp_chunks, cp_block_shift);
     const U4 x0 = load_row_safe(x, src_row, in_rows, x_row_u4, c_u4);
     U4 ov;
 #pragma unroll
@@ -204,7 +230,8 @@ __global__ __launch_bounds__(64, 6) void causal_conv1d_varlen_w4_f32w_kernel(
     U2 *__restrict__ out_k, U2 *__restrict__ out_v, int C_u2, int q_u2,
     int k_u2, int v_u2, int out_tokens, int64_t in_rows, int64_t pool_num_slots,
     int64_t x_row_u2, int w_row_stride, int64_t pool_slot_u2,
-    int64_t pool_tap_u2, int cp_size, int cp_shift, int cp_rows_per_rank) {
+    int64_t pool_tap_u2, int cp_size, int cp_shift, int cp_rows_per_rank,
+    int cp_chunks, int cp_block_shift) {
   const int c_u2 = blockIdx.x * 64 + threadIdx.x;
   if (c_u2 >= C_u2) {
     return;
@@ -269,9 +296,12 @@ __global__ __launch_bounds__(64, 6) void causal_conv1d_varlen_w4_f32w_kernel(
     }
   } else {
     const int64_t base_t = static_cast<int64_t>(seq_start) + t0;
-    const int64_t r3 = map_cp_row(base_t - 3, cp_size, cp_shift, cp_rows_per_rank);
-    const int64_t r2 = map_cp_row(base_t - 2, cp_size, cp_shift, cp_rows_per_rank);
-    const int64_t r1 = map_cp_row(base_t - 1, cp_size, cp_shift, cp_rows_per_rank);
+    const int64_t r3 = map_cp_row(base_t - 3, cp_size, cp_shift,
+                                  cp_rows_per_rank, cp_chunks, cp_block_shift);
+    const int64_t r2 = map_cp_row(base_t - 2, cp_size, cp_shift,
+                                  cp_rows_per_rank, cp_chunks, cp_block_shift);
+    const int64_t r1 = map_cp_row(base_t - 1, cp_size, cp_shift,
+                                  cp_rows_per_rank, cp_chunks, cp_block_shift);
     xm3 = load_row_safe(x, r3, in_rows, x_row_u2, c_u2);
     xm2 = load_row_safe(x, r2, in_rows, x_row_u2, c_u2);
     xm1 = load_row_safe(x, r1, in_rows, x_row_u2, c_u2);
@@ -280,7 +310,8 @@ __global__ __launch_bounds__(64, 6) void causal_conv1d_varlen_w4_f32w_kernel(
   for (int t = t0; t < t1; ++t) {
     const int tok_i = seq_start + t;
     const int64_t src_row =
-        map_cp_row(static_cast<int64_t>(tok_i), cp_size, cp_shift, cp_rows_per_rank);
+        map_cp_row(static_cast<int64_t>(tok_i), cp_size, cp_shift,
+                   cp_rows_per_rank, cp_chunks, cp_block_shift);
     const U2 x0 = load_row_safe(x, src_row, in_rows, x_row_u2, c_u2);
     U2 ov;
 #pragma unroll
@@ -315,7 +346,7 @@ __global__ __launch_bounds__(256) void causal_conv1d_varlen_w4_state_kernel(
     const bool *__restrict__ has_init, int C_u4, int out_tokens,
     int64_t in_rows, int64_t pool_num_slots, int64_t x_row_u4,
     int64_t pool_slot_u4, int64_t pool_tap_u4, int cp_size, int cp_shift,
-    int cp_rows_per_rank) {
+    int cp_rows_per_rank, int cp_chunks, int cp_block_shift) {
   const int c_u4 = blockIdx.x * 256 + threadIdx.x;
   if (c_u4 >= C_u4) {
     return;
@@ -341,17 +372,17 @@ __global__ __launch_bounds__(256) void causal_conv1d_varlen_w4_state_kernel(
     s0 = load_row_safe(
         x,
         map_cp_row(static_cast<int64_t>(eff_end) - 3, cp_size, cp_shift,
-                   cp_rows_per_rank),
+                   cp_rows_per_rank, cp_chunks, cp_block_shift),
         in_rows, x_row_u4, c_u4);
     s1 = load_row_safe(
         x,
         map_cp_row(static_cast<int64_t>(eff_end) - 2, cp_size, cp_shift,
-                   cp_rows_per_rank),
+                   cp_rows_per_rank, cp_chunks, cp_block_shift),
         in_rows, x_row_u4, c_u4);
     s2 = load_row_safe(
         x,
         map_cp_row(static_cast<int64_t>(eff_end) - 1, cp_size, cp_shift,
-                   cp_rows_per_rank),
+                   cp_rows_per_rank, cp_chunks, cp_block_shift),
         in_rows, x_row_u4, c_u4);
   } else {
     const U4 o1 = hi ? conv_pool[sb + pool_tap_u4] : U4{0, 0, 0, 0};
@@ -362,19 +393,19 @@ __global__ __launch_bounds__(256) void causal_conv1d_varlen_w4_state_kernel(
       s2 = load_row_safe(
           x,
           map_cp_row(static_cast<int64_t>(seq_start), cp_size, cp_shift,
-                     cp_rows_per_rank),
+                     cp_rows_per_rank, cp_chunks, cp_block_shift),
           in_rows, x_row_u4, c_u4);
     } else {
       s0 = o2;
       s1 = load_row_safe(
           x,
           map_cp_row(static_cast<int64_t>(seq_start), cp_size, cp_shift,
-                     cp_rows_per_rank),
+                     cp_rows_per_rank, cp_chunks, cp_block_shift),
           in_rows, x_row_u4, c_u4);
       s2 = load_row_safe(
           x,
           map_cp_row(static_cast<int64_t>(seq_start) + 1, cp_size, cp_shift,
-                     cp_rows_per_rank),
+                     cp_rows_per_rank, cp_chunks, cp_block_shift),
           in_rows, x_row_u4, c_u4);
     }
   }
@@ -425,7 +456,7 @@ __global__ __launch_bounds__(256) void copy_conv_track_states_bf16_kernel(
     const SlotIdxT *__restrict__ dst_slots, int C_u4, int64_t in_rows,
     int64_t pool_num_slots, int64_t x_row_u4, int64_t pool_slot_u4,
     int64_t pool_tap_u4, int conv_len, int cp_size, int cp_shift,
-    int cp_rows_per_rank) {
+    int cp_rows_per_rank, int cp_chunks, int cp_block_shift) {
   const int c_u4 = blockIdx.x * 256 + threadIdx.x;
   if (c_u4 >= C_u4) {
     return;
@@ -438,7 +469,8 @@ __global__ __launch_bounds__(256) void copy_conv_track_states_bf16_kernel(
   if (dst_slot < 0 || dst_slot >= pool_num_slots || tok < 0 || tok >= in_rows) {
     return;
   }
-  const int64_t src_row = map_cp_row(tok, cp_size, cp_shift, cp_rows_per_rank);
+  const int64_t src_row = map_cp_row(tok, cp_size, cp_shift, cp_rows_per_rank,
+                                     cp_chunks, cp_block_shift);
   if (src_row < 0 || src_row >= in_rows) {
     return;
   }
@@ -478,7 +510,7 @@ int launch_impl(const void *x, const void *w, const void *bias, void *conv_pool,
                 int64_t pool_num_slots, int64_t x_row_u4, int w_row_stride,
                 int64_t pool_slot_u4, int64_t pool_tap_u4, int max_seq_len,
                 int num_seqs, int cp_size, int cp_shift, int cp_rows_per_rank,
-                hipStream_t stream) {
+                int cp_chunks, int cp_block_shift, hipStream_t stream) {
   constexpr int kTTile = 32;
   if constexpr (WeightF32) {
     const int C_u2 = C_u4 * 2;
@@ -493,7 +525,7 @@ int launch_impl(const void *x, const void *w, const void *bias, void *conv_pool,
             static_cast<U2 *>(out_v), C_u2, q_u4 * 2, k_u4 * 2, v_u4 * 2,
             out_tokens, in_rows, pool_num_slots, x_row_u4 * 2, w_row_stride,
             pool_slot_u4 * 2, pool_tap_u4 * 2, cp_size, cp_shift,
-            cp_rows_per_rank);
+            cp_rows_per_rank, cp_chunks, cp_block_shift);
   } else {
     const dim3 grid_main((C_u4 + 63) / 64, (max_seq_len + kTTile - 1) / kTTile,
                          num_seqs);
@@ -505,7 +537,8 @@ int launch_impl(const void *x, const void *w, const void *bias, void *conv_pool,
             static_cast<U4 *>(out_q), static_cast<U4 *>(out_k),
             static_cast<U4 *>(out_v), C_u4, q_u4, k_u4, v_u4, out_tokens,
             in_rows, pool_num_slots, x_row_u4, w_row_stride, pool_slot_u4,
-            pool_tap_u4, cp_size, cp_shift, cp_rows_per_rank);
+            pool_tap_u4, cp_size, cp_shift, cp_rows_per_rank, cp_chunks,
+            cp_block_shift);
   }
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
@@ -517,7 +550,8 @@ int launch_impl(const void *x, const void *w, const void *bias, void *conv_pool,
         <<<grid_state, 256, 0, stream>>>(
             static_cast<const U4 *>(x), static_cast<U4 *>(conv_pool), qsl, cidx,
             has_init, C_u4, out_tokens, in_rows, pool_num_slots, x_row_u4,
-            pool_slot_u4, pool_tap_u4, cp_size, cp_shift, cp_rows_per_rank);
+            pool_slot_u4, pool_tap_u4, cp_size, cp_shift, cp_rows_per_rank,
+            cp_chunks, cp_block_shift);
     err = hipGetLastError();
     if (err != hipSuccess) {
       return static_cast<int>(err);
@@ -534,34 +568,35 @@ int dispatch_mode(const void *x, const void *w, const void *bias,
                   int64_t in_rows, int64_t pool_num_slots, int64_t x_row_u4,
                   int w_row_stride, int64_t pool_slot_u4, int64_t pool_tap_u4,
                   int max_seq_len, int num_seqs, int cp_size, int cp_shift,
-                  int cp_rows_per_rank, int apply_silu, int split_qkv,
-                  hipStream_t stream) {
+                  int cp_rows_per_rank, int cp_chunks, int cp_block_shift,
+                  int apply_silu, int split_qkv, hipStream_t stream) {
   if (apply_silu) {
     if (split_qkv) {
       return launch_impl<IdxT, WeightF32, true, true>(
           x, w, bias, conv_pool, qsl, cidx, has_init, out_q, out_k, out_v, C_u4,
           q_u4, k_u4, v_u4, out_tokens, in_rows, pool_num_slots, x_row_u4,
           w_row_stride, pool_slot_u4, pool_tap_u4, max_seq_len, num_seqs,
-          cp_size, cp_shift, cp_rows_per_rank, stream);
+          cp_size, cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift,
+          stream);
     }
     return launch_impl<IdxT, WeightF32, true, false>(
         x, w, bias, conv_pool, qsl, cidx, has_init, out_q, out_k, out_v, C_u4,
         q_u4, k_u4, v_u4, out_tokens, in_rows, pool_num_slots, x_row_u4,
         w_row_stride, pool_slot_u4, pool_tap_u4, max_seq_len, num_seqs,
-        cp_size, cp_shift, cp_rows_per_rank, stream);
+        cp_size, cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift, stream);
   }
   if (split_qkv) {
     return launch_impl<IdxT, WeightF32, false, true>(
         x, w, bias, conv_pool, qsl, cidx, has_init, out_q, out_k, out_v, C_u4,
         q_u4, k_u4, v_u4, out_tokens, in_rows, pool_num_slots, x_row_u4,
         w_row_stride, pool_slot_u4, pool_tap_u4, max_seq_len, num_seqs,
-        cp_size, cp_shift, cp_rows_per_rank, stream);
+        cp_size, cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift, stream);
   }
   return launch_impl<IdxT, WeightF32, false, false>(
       x, w, bias, conv_pool, qsl, cidx, has_init, out_q, out_k, out_v, C_u4,
       q_u4, k_u4, v_u4, out_tokens, in_rows, pool_num_slots, x_row_u4,
       w_row_stride, pool_slot_u4, pool_tap_u4, max_seq_len, num_seqs, cp_size,
-      cp_shift, cp_rows_per_rank, stream);
+      cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift, stream);
 }
 
 template <typename IdxT>
@@ -572,20 +607,23 @@ int dispatch_weight(const void *x, const void *w, const void *bias,
                     int64_t in_rows, int64_t pool_num_slots, int64_t x_row_u4,
                     int w_row_stride, int64_t pool_slot_u4, int64_t pool_tap_u4,
                     int max_seq_len, int num_seqs, int cp_size, int cp_shift,
-                    int cp_rows_per_rank, int weight_is_f32, int apply_silu,
-                    int split_qkv, hipStream_t stream) {
+                    int cp_rows_per_rank, int cp_chunks, int cp_block_shift,
+                    int weight_is_f32, int apply_silu, int split_qkv,
+                    hipStream_t stream) {
   if (weight_is_f32) {
     return dispatch_mode<IdxT, true>(
         x, w, bias, conv_pool, qsl, cidx, has_init, out_q, out_k, out_v, C_u4,
         q_u4, k_u4, v_u4, out_tokens, in_rows, pool_num_slots, x_row_u4,
         w_row_stride, pool_slot_u4, pool_tap_u4, max_seq_len, num_seqs,
-        cp_size, cp_shift, cp_rows_per_rank, apply_silu, split_qkv, stream);
+        cp_size, cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift,
+        apply_silu, split_qkv, stream);
   }
   return dispatch_mode<IdxT, false>(
       x, w, bias, conv_pool, qsl, cidx, has_init, out_q, out_k, out_v, C_u4,
       q_u4, k_u4, v_u4, out_tokens, in_rows, pool_num_slots, x_row_u4,
       w_row_stride, pool_slot_u4, pool_tap_u4, max_seq_len, num_seqs, cp_size,
-      cp_shift, cp_rows_per_rank, apply_silu, split_qkv, stream);
+      cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift, apply_silu,
+      split_qkv, stream);
 }
 
 }  // namespace
@@ -597,8 +635,8 @@ extern "C" int launch_causal_conv1d_varlen_bf16_w4(
     int out_tokens, int64_t in_rows, int64_t pool_num_slots, int64_t x_row_u4,
     int w_row_stride, int64_t pool_slot_u4, int64_t pool_tap_u4,
     int max_seq_len, int num_seqs, int cp_size, int cp_shift,
-    int cp_rows_per_rank, int weight_is_f32, int apply_silu, int split_qkv,
-    int cidx_is_int64, hipStream_t stream) {
+    int cp_rows_per_rank, int cp_chunks, int cp_block_shift, int weight_is_f32,
+    int apply_silu, int split_qkv, int cidx_is_int64, hipStream_t stream) {
   if (out_tokens <= 0 || num_seqs <= 0 || max_seq_len <= 0 || C_u4 <= 0) {
     return 0;
   }
@@ -608,16 +646,16 @@ extern "C" int launch_causal_conv1d_varlen_bf16_w4(
         static_cast<const int64_t *>(cidx), static_cast<const bool *>(has_init),
         out_q, out_k, out_v, C_u4, q_u4, k_u4, v_u4, out_tokens, in_rows,
         pool_num_slots, x_row_u4, w_row_stride, pool_slot_u4, pool_tap_u4,
-        max_seq_len, num_seqs, cp_size, cp_shift, cp_rows_per_rank,
-        weight_is_f32, apply_silu, split_qkv, stream);
+        max_seq_len, num_seqs, cp_size, cp_shift, cp_rows_per_rank, cp_chunks,
+        cp_block_shift, weight_is_f32, apply_silu, split_qkv, stream);
   }
   return dispatch_weight<int32_t>(
       x, w, bias, conv_pool, static_cast<const int32_t *>(qsl),
       static_cast<const int32_t *>(cidx), static_cast<const bool *>(has_init),
       out_q, out_k, out_v, C_u4, q_u4, k_u4, v_u4, out_tokens, in_rows,
       pool_num_slots, x_row_u4, w_row_stride, pool_slot_u4, pool_tap_u4,
-      max_seq_len, num_seqs, cp_size, cp_shift, cp_rows_per_rank, weight_is_f32,
-      apply_silu, split_qkv, stream);
+      max_seq_len, num_seqs, cp_size, cp_shift, cp_rows_per_rank, cp_chunks,
+      cp_block_shift, weight_is_f32, apply_silu, split_qkv, stream);
 }
 
 extern "C" int launch_cp_reorder_kda_gates_bf16(
@@ -644,8 +682,8 @@ extern "C" int launch_copy_conv_track_states_bf16(
     const void *dst_slots, int C_u4, int64_t in_rows, int64_t pool_num_slots,
     int64_t x_row_u4, int64_t pool_slot_u4, int64_t pool_tap_u4,
     int num_tracked, int conv_len, int cp_size, int cp_shift,
-    int cp_rows_per_rank, int track_is_int64, int slot_is_int64,
-    hipStream_t stream) {
+    int cp_rows_per_rank, int cp_chunks, int cp_block_shift,
+    int track_is_int64, int slot_is_int64, hipStream_t stream) {
   if (num_tracked <= 0 || conv_len <= 0 || C_u4 <= 0 || in_rows <= 0 ||
       pool_num_slots <= 0) {
     return 0;
@@ -659,7 +697,7 @@ extern "C" int launch_copy_conv_track_states_bf16(
               static_cast<const int64_t *>(track_idx),
               static_cast<const int64_t *>(dst_slots), C_u4, in_rows,
               pool_num_slots, x_row_u4, pool_slot_u4, pool_tap_u4, conv_len,
-              cp_size, cp_shift, cp_rows_per_rank);
+              cp_size, cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift);
     } else {
       copy_conv_track_states_bf16_kernel<int64_t, int32_t>
           <<<grid, 256, 0, stream>>>(
@@ -667,7 +705,7 @@ extern "C" int launch_copy_conv_track_states_bf16(
               static_cast<const int64_t *>(track_idx),
               static_cast<const int32_t *>(dst_slots), C_u4, in_rows,
               pool_num_slots, x_row_u4, pool_slot_u4, pool_tap_u4, conv_len,
-              cp_size, cp_shift, cp_rows_per_rank);
+              cp_size, cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift);
     }
   } else {
     if (slot_is_int64) {
@@ -677,7 +715,7 @@ extern "C" int launch_copy_conv_track_states_bf16(
               static_cast<const int32_t *>(track_idx),
               static_cast<const int64_t *>(dst_slots), C_u4, in_rows,
               pool_num_slots, x_row_u4, pool_slot_u4, pool_tap_u4, conv_len,
-              cp_size, cp_shift, cp_rows_per_rank);
+              cp_size, cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift);
     } else {
       copy_conv_track_states_bf16_kernel<int32_t, int32_t>
           <<<grid, 256, 0, stream>>>(
@@ -685,7 +723,7 @@ extern "C" int launch_copy_conv_track_states_bf16(
               static_cast<const int32_t *>(track_idx),
               static_cast<const int32_t *>(dst_slots), C_u4, in_rows,
               pool_num_slots, x_row_u4, pool_slot_u4, pool_tap_u4, conv_len,
-              cp_size, cp_shift, cp_rows_per_rank);
+              cp_size, cp_shift, cp_rows_per_rank, cp_chunks, cp_block_shift);
     }
   }
   return static_cast<int>(hipGetLastError());

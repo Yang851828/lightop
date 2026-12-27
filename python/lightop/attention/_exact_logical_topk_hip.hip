@@ -44,6 +44,7 @@ struct Shared {
   int rank;
   int tied;
   U32 cut;
+  U32 unique_val;
 };
 
 __device__ __forceinline__ U32 ordered(U32 bits) {
@@ -151,6 +152,7 @@ __device__ __forceinline__ void finish_cached(int n, int k, int *out, Shared &s)
     s.count = 0;
     s.tied = n;
   }
+  bool hit_unique = false;
   for (int shift = 24; shift >= 0; shift -= 8) {
     clear_hist(s);
     const U32 prefix = s.cut;
@@ -164,17 +166,19 @@ __device__ __forceinline__ void finish_cached(int n, int k, int *out, Shared &s)
       const U32 pfx2 = s.cut;
       const U32 m2 = ~((1u << shift) - 1u);
       for (int i = tid; i < n; i += kThreads) {
-        if ((s.keys[i] & m2) == pfx2) s.cut = s.keys[i];
+        if ((s.keys[i] & m2) == pfx2) s.unique_val = s.keys[i];
       }
       __syncthreads();
+      hit_unique = true;
       break;
     }
   }
-  const U32 boundary = s.cut;
+  const U32 boundary = hit_unique ? s.unique_val : s.cut;
   U32 min_inv_id = 0;
   if (s.tied > s.rank) {
     __syncthreads();
     if (!tid) s.cut = 0;
+    bool hit_unique_id = false;
     for (int shift = 24; shift >= 0; shift -= 8) {
       clear_hist(s);
       const U32 prefix = s.cut;
@@ -188,13 +192,14 @@ __device__ __forceinline__ void finish_cached(int n, int k, int *out, Shared &s)
         const U32 pfx2 = s.cut;
         const U32 m2 = ~((1u << shift) - 1u);
         for (int i = tid; i < n; i += kThreads) {
-          if (s.keys[i] == boundary && ((~s.ids[i] & m2) == pfx2)) s.cut = ~s.ids[i];
+          if (s.keys[i] == boundary && ((~s.ids[i] & m2) == pfx2)) s.unique_val = ~s.ids[i];
         }
         __syncthreads();
+        hit_unique_id = true;
         break;
       }
     }
-    min_inv_id = s.cut;
+    min_inv_id = hit_unique_id ? s.unique_val : s.cut;
   }
   for (int i = tid; i < n_round; i += kThreads) {
     bool take = false;
@@ -262,7 +267,7 @@ __device__ __forceinline__ bool coarse_fallback_prep(
         }
         if (tid < (n & 3)) atomicAdd(s.keys + (ordered(p[(n4 << 2) + tid]) >> 21), 1u);
       } else {
-        for (int i = tid; i < n; i += kThreads) {
+        for (int64_t i = tid; i < n; i += kThreads) {
           atomicAdd(s.keys + (ordered(p[i]) >> 21), 1u);
         }
       }
@@ -368,7 +373,7 @@ __device__ __forceinline__ bool coarse_fallback_prep(
       }
       if (tid < (n & 3)) handle(p[(n4 << 2) + tid], (n4 << 2) + tid);
     } else {
-      for (int i = tid; i < n; i += kThreads) handle(p[i], i);
+      for (int64_t i = tid; i < n; i += kThreads) handle(p[i], static_cast<int>(i));
     }
     __syncthreads();
     staged_n = sel_cnt;
@@ -455,8 +460,8 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
   const int n = min(max(0, ends[row]), width);
   int *out = dest + int64_t(row) * k;
   if (n <= k) {
-    for (int i = tid; i < k; i += kThreads) {
-      out[i] = i < n ? i : -1;
+    for (int64_t i = tid; i < k; i += kThreads) {
+      out[i] = i < n ? static_cast<int>(i) : -1;
     }
     return;
   }

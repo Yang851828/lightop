@@ -209,3 +209,41 @@ def test_exact_logical_topk_coarse_fallback_adversarial() -> None:
         torch.cuda.synchronize()
         ref = _ref_exact_logical_topk(logits, ends, k)
         _assert_set_exact(got, ref, ends, width)
+
+
+def test_exact_logical_topk_unique_early_exit_and_pad_boundaries() -> None:
+    """Stress finish_cached s.tied == 1 early-exit (key & ID) and multi-iter n <= k pad."""
+    _require_gfx938()
+    # 1. Key unique early-exit & ID unique early-exit inside finish_cached (n <= kCapacity):
+    #    Place candidates across distinct waves (indices 0..3071) so cross-wave ordering
+    #    exercises s.unique_val synchronization cleanly.
+    rows, width, k = 4, 3072, 1024
+    logits = torch.full((rows, width), -100.0, device="cuda", dtype=torch.float32)
+    # Row 0: 1023 large values (> 1000) + 1 unique boundary value (1.2345) in high wave
+    logits[0, :1023] = 2000.0
+    logits[0, 2999] = 1.2345
+    # Row 1: 1000 large values + 500 tied values at 5.0 spread across distinct top-ID bytes
+    #        so the ID radix pass hits s.tied == 1 on shift > 0.
+    logits[1, :1000] = 2000.0
+    logits[1, 1000:1500] = 5.0
+    # Row 2: Exact single unique key in mid wave, all others smaller with same top byte
+    logits[2, :1023] = 1024.0 + torch.arange(1023, device="cuda", dtype=torch.float32)
+    logits[2, 1537] = 0.000123
+    # Row 3: Exact boundary tie across >1024 slots with unique winning ID in byte 1
+    logits[3, :] = 3.0
+    logits[3, 0:512] = 10.0
+
+    ends = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    got = exact_logical_topk(logits, ends, k)
+    torch.cuda.synchronize()
+    ref = _ref_exact_logical_topk(logits, ends, k)
+    _assert_set_exact(got, ref, ends, width)
+
+    # 2. Multi-iteration n <= k padding loop (k > kThreads=1024) + unaligned fallback
+    k_pad = 2500
+    pad_logits = torch.randn((5, 2600), device="cuda", dtype=torch.float32)
+    pad_ends = torch.tensor([0, 1, 1024, 1025, 2500], device="cuda", dtype=torch.int32)
+    got_pad = exact_logical_topk(pad_logits[:, 1:2501], pad_ends, k_pad)
+    torch.cuda.synchronize()
+    ref_pad = _ref_exact_logical_topk(pad_logits[:, 1:2501], pad_ends, k_pad)
+    _assert_set_exact(got_pad, ref_pad, pad_ends, 2500)

@@ -196,18 +196,20 @@ def _worker(rank, store):
         assert post.negotiate(comm, wide=rank != 0) is narrow
         agreed = post.negotiate(comm)
         cu = min(torch.cuda.get_device_properties(i).multi_processor_count for i in range(4))
-        expected = narrow
+        grids = [narrow]
         if cu >= 64 and op._max_blocks() >= 63:
-            expected = post.wide_grid if cu >= 72 else post.medium_grid
-        assert agreed is expected
-        # Deliberately bypass agreement on one rank to exercise the legacy
-        # mixed-grid safety net in addition to the two uniform choices.
-        modes = (narrow, agreed, agreed if rank == 0 else narrow)
+            grids.append(post.medium_grid)
+            if cu >= 72:
+                grids.append(post.wide_grid)
+        assert agreed is grids[-1]
+        # Exercise every supported grid uniformly, then mix each larger
+        # grid on rank 0 with the default grid on the other ranks.
+        modes = grids + [grid if rank == 0 else narrow for grid in grids[1:]]
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             meta = _pool_view(comm, "meta", (1, aiter.meta_size() // 4), torch.int32)
-            for rows in (1, 6, 7, 9, 12, 13, 24, 36, 48, 65, 7):
+            for rows in (1, 6, 7, 8, 9, 12, 13, 24, 36, 48, 65, 7):
                 _check_rows(comm, stream, meta, rank, rows, modes)
             stream.synchronize()
         dist.barrier()

@@ -270,8 +270,9 @@ __device__ __forceinline__ bool coarse_fallback_prep(
       // Level >= 1 only triggers when > kCapacity elements fell into one 11-bit bin,
       // indicating heavy ties/clustering: use 2-bin wave ballot to collapse atomics.
       if (aligned) {
-        const int n4_pad = (n4 + kThreads - 1) & ~(kThreads - 1);
-        for (int i = tid; i < n4_pad; i += kThreads) {
+        const int64_t n4_pad =
+            (static_cast<int64_t>(n4) + kThreads - 1) & ~int64_t(kThreads - 1);
+        for (int64_t i = tid; i < n4_pad; i += kThreads) {
           const bool valid = (i < n4);
           Quad q = {0u, 0u, 0u, 0u};
           if (valid) q = reinterpret_cast<const Quad *>(p)[i];
@@ -283,12 +284,13 @@ __device__ __forceinline__ bool coarse_fallback_prep(
         }
         if (n & 3) {
           const bool valid = (tid < (n & 3));
-          const U32 v = valid ? ordered(p[(n4 << 2) + tid]) : 0u;
+          const U32 v = valid ? ordered(p[(static_cast<int64_t>(n4) << 2) + tid]) : 0u;
           wave_hist_add(s.keys, (v >> shift) & bin_mask, valid && ((v & mask) == prefix));
         }
       } else {
-        const int n_pad = (n + kThreads - 1) & ~(kThreads - 1);
-        for (int i = tid; i < n_pad; i += kThreads) {
+        const int64_t n_pad =
+            (static_cast<int64_t>(n) + kThreads - 1) & ~int64_t(kThreads - 1);
+        for (int64_t i = tid; i < n_pad; i += kThreads) {
           const bool valid = (i < n);
           const U32 v = valid ? ordered(p[i]) : 0u;
           wave_hist_add(s.keys, (v >> shift) & bin_mask, valid && ((v & mask) == prefix));
@@ -383,8 +385,8 @@ __device__ __forceinline__ bool coarse_fallback_prep(
   __syncthreads();
   int need_eq = k - gt_acc;
   int eq_pos = gt_acc;
-  constexpr int kChunk = 4 * kThreads;
-  for (int base = 0; base < n; base += kChunk) {
+  constexpr int64_t kChunk = 4 * kThreads;
+  for (int64_t base = 0; base < n; base += kChunk) {
     int cnt = 0;
     int matched[4];
     if (aligned && base + kChunk <= n) {
@@ -392,7 +394,7 @@ __device__ __forceinline__ bool coarse_fallback_prep(
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const U32 v = ordered(q[j]);
-        const int col = base + (tid << 2) + j;
+        const int col = static_cast<int>(base + (static_cast<int64_t>(tid) << 2) + j);
         if (v > boundary) {
           out[atomicAdd(&s.count, 1)] = col;
         } else if (need_eq > 0 && v == boundary) {
@@ -402,8 +404,9 @@ __device__ __forceinline__ bool coarse_fallback_prep(
     } else {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const int col = base + (tid << 2) + j;
-        if (col < n) {
+        const int64_t col64 = base + (static_cast<int64_t>(tid) << 2) + j;
+        if (col64 < n) {
+          const int col = static_cast<int>(col64);
           const U32 v = ordered(p[col]);
           if (v > boundary) {
             out[atomicAdd(&s.count, 1)] = col;
@@ -560,26 +563,27 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
       }
       int need = k - gt;
       int out_pos = gt;
-      constexpr int kChunk = 4 * kThreads;
+      constexpr int64_t kChunk = 4 * kThreads;
       const int wave = tid >> 6;
-      for (int base = 0; base < n && need > 0; base += kChunk) {
+      for (int64_t base = 0; base < n && need > 0; base += kChunk) {
         int cnt = 0;
         int matched[4];
-        const int qbase = base >> 2;
+        const int64_t qbase = base >> 2;
         if (base + kChunk <= n) {
           const Quad q = p4[qbase + tid];
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             if (ordered(q[j]) == pivot) {
-              matched[cnt++] = base + (tid << 2) + j;
+              matched[cnt++] =
+                  static_cast<int>(base + (static_cast<int64_t>(tid) << 2) + j);
             }
           }
         } else {
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            const int col = base + (tid << 2) + j;
-            if (col < n && ordered(p[col]) == pivot) {
-              matched[cnt++] = col;
+            const int64_t col64 = base + (static_cast<int64_t>(tid) << 2) + j;
+            if (col64 < n && ordered(p[col64]) == pivot) {
+              matched[cnt++] = static_cast<int>(col64);
             }
           }
         }

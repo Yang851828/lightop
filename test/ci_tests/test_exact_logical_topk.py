@@ -222,10 +222,12 @@ def test_exact_logical_topk_unique_early_exit_and_pad_boundaries() -> None:
     # Row 0: 1023 large values (> 1000) + 1 unique boundary value (1.2345) in high wave
     logits[0, :1023] = 2000.0
     logits[0, 2999] = 1.2345
-    # Row 1: 1000 large values + 500 tied values at 5.0 spread across distinct top-ID bytes
-    #        so the ID radix pass hits s.tied == 1 on shift > 0.
-    logits[1, :1000] = 2000.0
-    logits[1, 1000:1500] = 5.0
+    # Row 1: 1023 large values + 2 sparse tied values (1255, 2310) in different
+    #        shift=8 ID buckets so the ID radix pass hits s.tied == 1 (hit_unique_id)
+    #        at shift=8 and must select 1255 while excluding 2310.
+    logits[1, :1023] = 2000.0
+    logits[1, 1255] = 5.0
+    logits[1, 2310] = 5.0
     # Row 2: Exact single unique key in mid wave, all others smaller with same top byte
     logits[2, :1023] = 1024.0 + torch.arange(1023, device="cuda", dtype=torch.float32)
     logits[2, 1537] = 0.000123

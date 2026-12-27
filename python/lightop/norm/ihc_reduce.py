@@ -24,8 +24,10 @@ IHC_POST_REDUCE_STREAMS = 4
 IHC_POST_REDUCE_WIDTH = IHC_POST_REDUCE_STREAMS * IHC_POST_REDUCE_HIDDEN_DIM
 IHC_POST_REDUCE_SPLITS = IHC_POST_REDUCE_WIDTH // 1024
 IHC_POST_REDUCE_FAST_CAP_LIMIT = 50000.0
+IHC_POST_REDUCE_MODES = ("exact_tree", "fast_wave64")
 
 _MAX_LINEAR_INDEX = 2**31 - 1
+_MAX_GRID_X = 65535
 _FP32_MAX = 3.4028234663852886e38
 
 
@@ -62,8 +64,12 @@ def _valid_finite_scalar(value, *, positive: bool = False) -> bool:
     return True
 
 
+_LAUNCH_FAST_FN = None
+
+
 @functools.cache
 def _launch_fn():
+    global _LAUNCH_FAST_FN
     source = Path(__file__).with_name("_ihc_post_reduce_hip.hip")
     if not torch.version.hip or not torch.cuda.is_available():
         raise RuntimeError("ihc_post_reduce requires a HIP device")
@@ -93,8 +99,8 @@ def _launch_fn():
         with_cuda=True,
         is_python_module=False,
     )
-    fn = ct.CDLL(binary).launch_ihc_post_reduce
-    fn.argtypes = [
+    lib = ct.CDLL(binary)
+    argtypes = [
         ct.c_void_p,
         ct.c_void_p,
         ct.c_void_p,
@@ -109,8 +115,35 @@ def _launch_fn():
         ct.c_int,
         ct.c_void_p,
     ]
-    fn.restype = ct.c_int
-    return fn
+    fn_exact = lib.launch_ihc_post_reduce
+    fn_exact.argtypes = argtypes
+    fn_exact.restype = ct.c_int
+    fn_fast = lib.launch_ihc_post_reduce_fast_wave64
+    fn_fast.argtypes = [
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_int,  # rows
+        ct.c_int,  # hidden_dim
+        ct.c_int,  # streams
+        ct.c_float,
+        ct.c_float,
+        ct.c_int,
+        ct.c_void_p,
+    ]
+    fn_fast.restype = ct.c_int
+    _LAUNCH_FAST_FN = fn_fast
+    return fn_exact
+
+
+def _launch_fast_fn():
+    _launch_fn()
+    return _LAUNCH_FAST_FN
 
 
 def is_ihc_post_reduce_prepared() -> bool:
@@ -150,7 +183,10 @@ def can_use_ihc_post_reduce(
     soft_clamp_limit: Optional[float] = None,
     shared: Optional[torch.Tensor] = None,
     alpha: float = 1.0,
+    reduction_mode: str = "exact_tree",
 ) -> bool:
+    if reduction_mode not in IHC_POST_REDUCE_MODES:
+        return False
     if not (
         isinstance(hidden, torch.Tensor)
         and hidden.is_cuda
@@ -158,21 +194,40 @@ def can_use_ihc_post_reduce(
     ):
         return False
     dev = hidden.device
+    is_fast = reduction_mode == "fast_wave64"
+    bf16_align = 16 if is_fast else 8
     if not (
-        _valid_tensor_base(hidden, dev, torch.bfloat16, 8)
-        and _valid_tensor_base(residual, dev, torch.bfloat16, 8)
+        _valid_tensor_base(hidden, dev, torch.bfloat16, bf16_align)
+        and _valid_tensor_base(residual, dev, torch.bfloat16, bf16_align)
         and _valid_tensor_base(post, dev, torch.float32, 4)
         and _valid_tensor_base(weight, dev, torch.float32, 16)
         and hidden.ndim == 2
         and residual.ndim == 2
         and post.ndim == 2
         and weight.ndim == 2
-        and hidden.shape[1] == IHC_POST_REDUCE_HIDDEN_DIM
-        and residual.shape == (hidden.shape[0], IHC_POST_REDUCE_WIDTH)
+    ):
+        return False
+    rows, hidden_dim = hidden.shape
+    streams = post.shape[1]
+    if is_fast:
+        if (
+            hidden_dim <= 0
+            or (hidden_dim % 1024) != 0
+            or streams <= 0
+            or (streams * (hidden_dim // 1024)) > _MAX_GRID_X
+        ):
+            return False
+        width = streams * hidden_dim
+    else:
+        if hidden_dim != IHC_POST_REDUCE_HIDDEN_DIM or streams != IHC_POST_REDUCE_STREAMS:
+            return False
+        width = IHC_POST_REDUCE_WIDTH
+    if not (
+        residual.shape == (rows, width)
         and residual.numel() <= _MAX_LINEAR_INDEX
-        and post.shape == (hidden.shape[0], IHC_POST_REDUCE_STREAMS)
+        and post.shape == (rows, streams)
         and weight.shape[0] >= 8
-        and weight.shape[1] == IHC_POST_REDUCE_WIDTH
+        and weight.shape[1] == width
         and _valid_finite_scalar(alpha, positive=False)
         and (
             soft_clamp_limit is None
@@ -181,7 +236,7 @@ def can_use_ihc_post_reduce(
     ):
         return False
     if shared is not None and not (
-        _valid_tensor_base(shared, dev, torch.bfloat16, 8)
+        _valid_tensor_base(shared, dev, torch.bfloat16, bf16_align)
         and shared.shape == hidden.shape
     ):
         return False
@@ -203,11 +258,18 @@ def ihc_post_reduce(
     soft_clamp_limit: Optional[float] = None,
     shared: Optional[torch.Tensor] = None,
     alpha: float = 1.0,
+    reduction_mode: str = "exact_tree",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return ``(updated [rows, 28672] bf16, partial [rows, 28, 8] fp32, squares [rows, 28] fp32)``.
+    """Return ``(updated [rows, W] bf16, partial [rows, splits, 8] fp32, squares [rows, splits] fp32)``.
 
-    Bit-exact against the 1024-column split Triton reference reduction tree on
-    gfx938 across all combinations of ``shared`` and ``soft_clamp_limit``.
+    - ``reduction_mode="exact_tree"`` (default): fixed ``D=7168``, ``S=4``
+      (``W=28672``, ``splits=28``), matching the 1024-column split Triton
+      reference reduction tree bit-for-bit.
+    - ``reduction_mode="fast_wave64"``: single-wave64 zero-LDS contiguous
+      128-bit kernel supporting any ``D > 0`` divisible by 1024 and ``S >= 1``
+      (``W = S * D``, ``splits = W // 1024 <= 65535``); keeps ``updated``
+      bit-exact and computes FP32 ``partial``/``squares`` via pure-DPP wave64
+      reductions.
     """
     if not can_use_ihc_post_reduce(
         hidden,
@@ -217,21 +279,28 @@ def ihc_post_reduce(
         soft_clamp_limit=soft_clamp_limit,
         shared=shared,
         alpha=alpha,
+        reduction_mode=reduction_mode,
     ):
         raise ValueError(
             "ihc_post_reduce requires contiguous aligned tensors on one gfx938 "
-            f"device with hidden [rows, {IHC_POST_REDUCE_HIDDEN_DIM}] bf16, "
-            f"residual [rows, {IHC_POST_REDUCE_WIDTH}] bf16 (numel <= 2^31-1), "
-            f"post [rows, {IHC_POST_REDUCE_STREAMS}] fp32, "
-            f"weight [>=8, {IHC_POST_REDUCE_WIDTH}] fp32 (16B aligned), "
-            "optional matching bf16 shared tensor, finite alpha, and optional "
-            "finite positive soft_clamp_limit"
+            "device: for reduction_mode='exact_tree', hidden "
+            f"[rows, {IHC_POST_REDUCE_HIDDEN_DIM}] bf16 (8B aligned), residual "
+            f"[rows, {IHC_POST_REDUCE_WIDTH}] bf16, post "
+            f"[rows, {IHC_POST_REDUCE_STREAMS}] fp32, weight "
+            f"[>=8, {IHC_POST_REDUCE_WIDTH}] fp32 (16B aligned); for "
+            "reduction_mode='fast_wave64', hidden [rows, D] bf16 (16B aligned, "
+            "D > 0 and D % 1024 == 0), post [rows, S] fp32 (S >= 1), residual "
+            "[rows, W] bf16 (16B aligned, W = S * D, splits = W // 1024 <= 65535, "
+            "numel <= 2^31-1), weight [>=8, W] fp32 (16B aligned); plus optional "
+            "matching bf16 shared tensor, finite alpha, optional finite positive "
+            f"soft_clamp_limit, and reduction_mode in {IHC_POST_REDUCE_MODES}"
         )
 
     rows = hidden.shape[0]
+    splits = residual.shape[1] // 1024
     updated = torch.empty_like(residual)
-    partial = post.new_empty((rows, IHC_POST_REDUCE_SPLITS, 8))
-    squares = post.new_empty((rows, IHC_POST_REDUCE_SPLITS))
+    partial = post.new_empty((rows, splits, 8))
+    squares = post.new_empty((rows, splits))
     if rows:
         if soft_clamp_limit is None:
             cap_mode = 0
@@ -240,25 +309,45 @@ def ihc_post_reduce(
             limit_val = float(soft_clamp_limit)
             cap_mode = 1 if limit_val == IHC_POST_REDUCE_FAST_CAP_LIMIT else 2
         with torch.cuda.device(hidden.device):
-            fn = _launch_fn()
             stream = torch.cuda.current_stream(hidden.device).cuda_stream
-            status = fn(
-                hidden.data_ptr(),
-                residual.data_ptr(),
-                post.data_ptr(),
-                weight.data_ptr(),
-                0 if shared is None else shared.data_ptr(),
-                updated.data_ptr(),
-                partial.data_ptr(),
-                squares.data_ptr(),
-                rows,
-                float(alpha),
-                limit_val,
-                cap_mode,
-                stream,
-            )
+            if reduction_mode == "fast_wave64":
+                fn = _launch_fast_fn()
+                status = fn(
+                    hidden.data_ptr(),
+                    residual.data_ptr(),
+                    post.data_ptr(),
+                    weight.data_ptr(),
+                    0 if shared is None else shared.data_ptr(),
+                    updated.data_ptr(),
+                    partial.data_ptr(),
+                    squares.data_ptr(),
+                    rows,
+                    hidden.shape[1],
+                    post.shape[1],
+                    float(alpha),
+                    limit_val,
+                    cap_mode,
+                    stream,
+                )
+            else:
+                fn = _launch_fn()
+                status = fn(
+                    hidden.data_ptr(),
+                    residual.data_ptr(),
+                    post.data_ptr(),
+                    weight.data_ptr(),
+                    0 if shared is None else shared.data_ptr(),
+                    updated.data_ptr(),
+                    partial.data_ptr(),
+                    squares.data_ptr(),
+                    rows,
+                    float(alpha),
+                    limit_val,
+                    cap_mode,
+                    stream,
+                )
             if status != 0:
                 raise RuntimeError(
-                    f"launch_ihc_post_reduce failed with HIP status {status}"
+                    f"launch_ihc_post_reduce ({reduction_mode}) failed with HIP status {status}"
                 )
     return updated, partial, squares

@@ -31,69 +31,97 @@ __device__ __forceinline__ float round_bf16(float x) {
   return __uint_as_float((u + 0x7fff + ((u >> 16) & 1)) & 0xffff0000u);
 }
 
-// On gfx938 the FP32 gate is identical to its endpoint for all
-// |x| <= 2^-26 and |x| >= 256, excluding NaNs. Keep their original
-// encodings and reduce the working set for wide exponent ranges.
-__device__ __forceinline__ unsigned gate_index(unsigned bits) {
-  const unsigned a = bits & 0x7fff;
-  return (bits & 0x8000) | (a > 0x7f80 ? a : min(0x4380u, max(0x3280u, a)));
+constexpr int Threads = 192;
+constexpr int LookupThreads = 3072 / 8; // one BF16 vector pair per thread
+
+template <int Code>
+__device__ __forceinline__ float max_dpp(float x) {
+  return fmaxf(x, __uint_as_float(__builtin_amdgcn_update_dpp(
+                      0, __float_as_uint(x), Code, 15, 15, true)));
 }
 
-constexpr int Threads = 192;
 template <bool Masked = false, bool LookupGate = false>
 __device__ __forceinline__ void
 swiglu_row(int row, const B8 *__restrict__ input, Q8 *__restrict__ out,
            float *__restrict__ scales, int nan_column = 0,
            const float *__restrict__ gate_values = nullptr) {
   constexpr int Packs = 3072 / 8;
-  constexpr int Items = Packs / Threads;
+  constexpr int Block = LookupGate ? LookupThreads : Threads;
+  constexpr int Items = Packs / Block;
   int t = threadIdx.x;
-  __shared__ float maxima[Threads / 64];
+  __shared__ float maxima[Block / 64];
   int pos = row * Packs;
   float a[Items][8], mx = Masked ? __uint_as_float(0x7fc00000u) : 0.0f;
 #pragma unroll
   for (int i = 0; i < Items; ++i) {
-    int offset = 2 * pos + i * Threads + t;
+    int offset = 2 * pos + i * Block + t;
     B8 gate = input[offset], up = input[offset + Packs];
+    if constexpr (LookupGate) {
+      static_assert(Masked);
+      // Stage four independent LUT reads before consuming any of them.
+      // This scheduling barrier emits no wave synchronization.
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      float a_gate;
-      if constexpr (LookupGate) {
-        static_assert(Masked);
-        a_gate = gate_values[gate_index(gate[j])];
-      } else {
+      for (int start = 0; start < 8; start += 4) {
+        float values[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          values[j] = gate_values[gate[start + j]];
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+          int col = start + j;
+          float lo = values[j] * soften<true>(up[col]);
+          float hi = values[j + 1] * soften<true>(up[col + 1]);
+          unsigned pair;
+          asm("v_cvt_pk_bf16_f32 %0, %1, %2" : "=v"(pair) : "v"(lo), "v"(hi));
+          a[i][col] = __uint_as_float(pair << 16);
+          a[i][col + 1] = __uint_as_float(pair & 0xffff0000u);
+          mx = fmaxf(fmaxf(mx, fabsf(a[i][col])), fabsf(a[i][col + 1]));
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
         float g = soften<Masked>(gate[j]);
-        a_gate = g * sigmoid(g);
+        float v = g * sigmoid(g) * soften<Masked>(up[j]);
+        if constexpr (Masked) {
+          const unsigned bits = __builtin_hcu_cvt_bf16_f32(v, false, false);
+          a[i][j] = __uint_as_float(bits << 16);
+        } else {
+          a[i][j] = round_bf16(v);
+        }
+        mx = fmaxf(mx, fabsf(a[i][j]));
       }
-      float v = a_gate * soften<Masked>(up[j]);
-      if constexpr (Masked) {
-        // Native conversion keeps NaNs as NaNs. The all-NaN scale still
-        // uses the reference payload selected below.
-        const unsigned bits = __builtin_hcu_cvt_bf16_f32(v, false, false);
-        a[i][j] = __uint_as_float(bits << 16);
-      } else {
-        a[i][j] = round_bf16(v);
-      }
-      mx = fmaxf(mx, fabsf(a[i][j]));
     }
   }
-  // Only the first two exchanges cross a 16-lane DPP row.
+  if constexpr (LookupGate) {
+    // Reduce within each 16-lane row, then broadcast lanes 15 and 31.
+    mx = max_dpp<273>(max_dpp<274>(max_dpp<276>(max_dpp<280>(mx))));
+    mx = max_dpp<323>(max_dpp<322>(mx));
+    if (t % 64 == 63)
+      maxima[t / 64] = mx;
+  } else {
+    // Only the first two exchanges cross a 16-lane DPP row.
 #pragma unroll
-  for (int step = 32; step >= 16; step >>= 1)
-    mx = fmaxf(mx, __shfl_xor(mx, step, 64));
-  mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(
-                     __float_as_uint(mx), 0x128, 15, 15, true)));
-  mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(
-                     __float_as_uint(mx), 0x124, 15, 15, true)));
-  mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(mx),
-                                                          0x4e, 15, 15, true)));
-  mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(mx),
-                                                          0xb1, 15, 15, true)));
-  if (t % 64 == 0)
-    maxima[t / 64] = mx;
+    for (int step = 32; step >= 16; step >>= 1)
+      mx = fmaxf(mx, __shfl_xor(mx, step, 64));
+    mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(
+                       __float_as_uint(mx), 0x128, 15, 15, true)));
+    mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(
+                       __float_as_uint(mx), 0x124, 15, 15, true)));
+    mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(mx),
+                                                            0x4e, 15, 15, true)));
+    mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(mx),
+                                                            0xb1, 15, 15, true)));
+    if (t % 64 == 0)
+      maxima[t / 64] = mx;
+  }
   __syncthreads();
+  // Only the wave owners have a valid partial after DPP. Inactive lanes
+  // can hold zero, which must not override a row containing only NaNs.
+  mx = maxima[0];
 #pragma unroll
-  for (int i = 0; i < Threads / 64; ++i)
+  for (int i = 1; i < Block / 64; ++i)
     mx = fmaxf(mx, maxima[i]);
   if (t == 0) {
     if constexpr (Masked) {
@@ -118,13 +146,16 @@ swiglu_row(int row, const B8 *__restrict__ input, Q8 *__restrict__ out,
       float v = a[i][j] * inv;
       // Truncate toward zero after the signed half-step, matching Triton.
       float biased = v + copysignf(0.5f, v);
-      // The masked Triton kernel applies min first, mapping NaN to +127.
-      if constexpr (Masked)
+      // Row absmax bounds finite values by 127 before the half-step.
+      // Truncation stays in range. Keep min first to map NaN to +127.
+      if constexpr (LookupGate)
+        q[j] = static_cast<int8_t>(fminf(127.0f, biased));
+      else if constexpr (Masked)
         q[j] = static_cast<int8_t>(fmaxf(-128.0f, fminf(127.0f, biased)));
       else
         q[j] = static_cast<int8_t>(fminf(127.0f, fmaxf(-128.0f, biased)));
     }
-    out[pos + i * Threads + t] = q;
+    out[pos + i * Block + t] = q;
   }
 }
 } // namespace

@@ -26,7 +26,7 @@ constexpr int post_block_limit(int mode) {
 }
 
 template <bool Fuse>
-__global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
+__device__ __forceinline__ void ipc_post_impl(
     aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
     int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
     const F4 *__restrict__ weight, B4 *__restrict__ updated,
@@ -46,13 +46,12 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
   // its own epoch since the communicator is shared with other collectives.
   const int peer = threadIdx.x & 3;
   const int signal_slot = blockIdx.x + (threadIdx.x / 4) * gridDim.x;
-  const bool signal =
-      signal_slot < rows * kPostTiles && signal_slot < kSignalBlocks;
+  const bool signal = signal_slot < rows * kPostTiles && signal_slot < kSignalBlocks;
   uint32_t start = 0;
   if (signal) {
     start = local->_flag[signal_slot] + 1;
-    __scoped_atomic_store_n(&signals.signals[peer]->start[signal_slot][rank],
-                            start, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_store_n(&signals.signals[peer]->start[signal_slot][rank], start,
+                            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
   // Projection weights are rank-local. Overlap those independent reads
   // with peer arrival, but keep IPC payload loads after the start barrier.
@@ -65,10 +64,10 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
   for (int i = 0; i < 4; ++i)
     inputs[i] = reinterpret_cast<const P *>(peers->ptrs[(rank + i) & 3]);
   if (signal) {
-    while (int32_t(__scoped_atomic_load_n(&local->start[signal_slot][peer],
-                                          __ATOMIC_RELAXED,
-                                          __MEMORY_SCOPE_DEVICE) -
-                   start) < 0) {
+    while (int32_t(
+               __scoped_atomic_load_n(&local->start[signal_slot][peer],
+                                      __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) -
+               start) < 0) {
     }
   }
   __syncthreads();
@@ -167,33 +166,51 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
       local->_flag[signal_slot] = done;
   }
 }
+
+// Keep the original kernel name and argument layout for split callers.
+__global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
+    aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
+    int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
+    const F4 *__restrict__ weight, B4 *__restrict__ updated,
+    float *__restrict__ partial, float *__restrict__ squares, int rows) {
+  ipc_post_impl<false>(peers, signals, local, rank, residual, post, weight,
+                       updated, partial, squares, rows, {});
+}
+
+__global__ __launch_bounds__(1024) void ipc_post_finish_rows(
+    aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
+    int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
+    const F4 *__restrict__ weight, B4 *__restrict__ updated,
+    float *__restrict__ partial, float *__restrict__ squares, int rows,
+    PostFinish z) {
+  ipc_post_impl<true>(peers, signals, local, rank, residual, post, weight,
+                      updated, partial, squares, rows, z);
+}
 } // namespace
 
 extern "C" int lightop_ihc_ipc_post_max_blocks() { return aiter::kMaxBlocks; }
 
-extern "C" int lightop_ihc_ipc_post_rows(aiter::CustomAllreduce *comm,
-                                         void *pool, const B4 *residual,
-                                         const float *post, const F4 *weight,
-                                         B4 *updated, float *partial,
-                                         float *squares, int rows,
-                                         int grid_mode, hipStream_t stream) {
+extern "C" int lightop_ihc_ipc_post_rows(
+    aiter::CustomAllreduce *comm, void *pool, const B4 *residual,
+    const float *post, const F4 *weight, B4 *updated, float *partial,
+    float *squares, int rows, int grid_mode, hipStream_t stream) {
   if (rows < 1 || rows > INT32_MAX / (4 * D) || !comm ||
       comm->world_size_ != 4 || !comm->input_buffer.count(pool) || !residual ||
       !post || !weight || !updated || !partial || !squares)
     return hipErrorInvalidValue;
   const int limit = post_block_limit(grid_mode);
   const int blocks = rows * kPostTiles < limit ? rows * kPostTiles : limit;
-  ipc_post_reduce_rows<false><<<blocks, 1024, 0, stream>>>(
+  ipc_post_reduce_rows<<<blocks, 1024, 0, stream>>>(
       comm->get_buffer_RD(stream, pool), comm->sg_, comm->self_sg_, comm->rank_,
-      residual, post, weight, updated, partial, squares, rows, {});
+      residual, post, weight, updated, partial, squares, rows);
   return hipGetLastError();
 }
 
 extern "C" int lightop_ihc_ipc_post(aiter::CustomAllreduce *comm, void *pool,
-                                    const B4 *residual, const float *post,
-                                    const F4 *weight, B4 *updated,
-                                    float *partial, float *squares, int rows,
-                                    hipStream_t stream) {
+                                   const B4 *residual, const float *post,
+                                   const F4 *weight, B4 *updated,
+                                   float *partial, float *squares, int rows,
+                                   hipStream_t stream) {
   return lightop_ihc_ipc_post_rows(comm, pool, residual, post, weight, updated,
                                    partial, squares, rows, 0, stream);
 }
@@ -214,7 +231,7 @@ extern "C" int lightop_ihc_ipc_post_finish(
   const int blocks = rows * kPostTiles < limit ? rows * kPostTiles : limit;
   PostFinish z = {scale, base,   rms, output, quant, out_s,
                   gate,  counts, eps, hc_eps, mult,  norm_eps};
-  ipc_post_reduce_rows<true><<<blocks, 1024, 0, stream>>>(
+  ipc_post_finish_rows<<<blocks, 1024, 0, stream>>>(
       comm->get_buffer_RD(stream, pool), comm->sg_, comm->self_sg_, comm->rank_,
       residual, post, weight, updated, partial, squares, rows, z);
   return hipGetLastError();

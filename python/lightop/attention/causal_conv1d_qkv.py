@@ -62,6 +62,12 @@ def _cp_shift(cp_size: int) -> int:
     return -1
 
 
+def _pow2_shift(value: int) -> int:
+    if value > 0 and (value & (value - 1)) == 0:
+        return value.bit_length() - 1
+    return -1
+
+
 def _valid_tensor(
     t,
     device: torch.device,
@@ -179,6 +185,8 @@ def _launch_fn():
         ct.c_int,     # cp_size
         ct.c_int,     # cp_shift
         ct.c_int,     # cp_rows_per_rank
+        ct.c_int,     # cp_chunks
+        ct.c_int,     # cp_block_shift
         ct.c_int,     # weight_is_f32
         ct.c_int,     # apply_silu
         ct.c_int,     # split_qkv
@@ -226,6 +234,8 @@ def _launch_fn():
         ct.c_int,     # cp_size
         ct.c_int,     # cp_shift
         ct.c_int,     # cp_rows_per_rank
+        ct.c_int,     # cp_chunks
+        ct.c_int,     # cp_block_shift
         ct.c_int,     # track_is_int64
         ct.c_int,     # slot_is_int64
         ct.c_void_p,  # stream
@@ -291,6 +301,7 @@ def _validate_cp_layout(
     cp_size: int,
     cp_rows_per_rank: int,
     total_tokens: Optional[int],
+    cp_chunks: int = 1,
 ) -> Optional[int]:
     if isinstance(cp_size, bool) or not isinstance(cp_size, int) or cp_size < 1:
         return None
@@ -300,8 +311,20 @@ def _validate_cp_layout(
         or cp_rows_per_rank < 0
     ):
         return None
-    if cp_size > 1:
-        if cp_rows_per_rank <= 0 or cp_size * cp_rows_per_rank != in_rows:
+    if (
+        isinstance(cp_chunks, bool)
+        or not isinstance(cp_chunks, int)
+        or cp_chunks < 1
+    ):
+        return None
+    if cp_size == 1:
+        if cp_chunks != 1:
+            return None
+    else:
+        if (
+            cp_rows_per_rank <= 0
+            or cp_chunks * cp_size * cp_rows_per_rank != in_rows
+        ):
             return None
     out_tokens = in_rows if total_tokens is None else total_tokens
     if (
@@ -329,6 +352,7 @@ def can_use_causal_conv1d_varlen_bf16(
     cp_size: int = 1,
     cp_rows_per_rank: int = 0,
     total_tokens: Optional[int] = None,
+    cp_chunks: int = 1,
 ) -> bool:
     if activation not in CAUSAL_CONV1D_ACTIVATIONS:
         return False
@@ -358,7 +382,7 @@ def can_use_causal_conv1d_varlen_bf16(
     ):
         return False
     out_tokens = _validate_cp_layout(
-        x.shape[0], cp_size, cp_rows_per_rank, total_tokens
+        x.shape[0], cp_size, cp_rows_per_rank, total_tokens, cp_chunks=cp_chunks
     )
     if out_tokens is None:
         return False
@@ -455,6 +479,7 @@ def causal_conv1d_varlen_bf16(
     cp_size: int = 1,
     cp_rows_per_rank: int = 0,
     total_tokens: Optional[int] = None,
+    cp_chunks: int = 1,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Run fused channel-last varlen BF16 causal_conv1d (width=4) on gfx938.
 
@@ -488,6 +513,7 @@ def causal_conv1d_varlen_bf16(
         cp_size=cp_size,
         cp_rows_per_rank=cp_rows_per_rank,
         total_tokens=total_tokens,
+        cp_chunks=cp_chunks,
     ):
         raise ValueError(
             "causal_conv1d_varlen_bf16 requires aligned BF16 input x [T, C] "
@@ -531,6 +557,8 @@ def causal_conv1d_varlen_bf16(
         cp_s = int(cp_size)
         cp_sh = _cp_shift(cp_s)
         cp_rpr = int(cp_rows_per_rank) if cp_s > 1 else 0
+        cp_ch = int(cp_chunks) if cp_s > 1 else 1
+        cp_bsh = _pow2_shift(cp_s * cp_rpr) if cp_ch > 1 else -1
         with torch.cuda.device(x.device):
             fn = _launch_fn()
             stream = torch.cuda.current_stream(x.device).cuda_stream
@@ -561,6 +589,8 @@ def causal_conv1d_varlen_bf16(
                 cp_s,
                 cp_sh,
                 cp_rpr,
+                cp_ch,
+                cp_bsh,
                 weight_is_f32,
                 apply_silu,
                 split_qkv,
@@ -692,6 +722,7 @@ def can_use_copy_conv_track_states_bf16(
     *,
     cp_size: int = 1,
     cp_rows_per_rank: int = 0,
+    cp_chunks: int = 1,
 ) -> bool:
     if not (
         isinstance(x, torch.Tensor)
@@ -711,7 +742,12 @@ def can_use_copy_conv_track_states_bf16(
         and x.stride(0) >= x.shape[1]
     ):
         return False
-    if _validate_cp_layout(x.shape[0], cp_size, cp_rows_per_rank, None) is None:
+    if (
+        _validate_cp_layout(
+            x.shape[0], cp_size, cp_rows_per_rank, None, cp_chunks=cp_chunks
+        )
+        is None
+    ):
         return False
     channels = x.shape[1]
     if not (
@@ -750,6 +786,7 @@ def copy_conv_track_states_bf16(
     *,
     cp_size: int = 1,
     cp_rows_per_rank: int = 0,
+    cp_chunks: int = 1,
 ) -> None:
     """Copy tracked conv states directly from channel-last ``x`` into ``conv_pool``."""
     if not can_use_copy_conv_track_states_bf16(
@@ -759,6 +796,7 @@ def copy_conv_track_states_bf16(
         conv_states_mask_indices,
         cp_size=cp_size,
         cp_rows_per_rank=cp_rows_per_rank,
+        cp_chunks=cp_chunks,
     ):
         raise ValueError(
             "copy_conv_track_states_bf16 requires aligned BF16 x [T, C] and "
@@ -770,6 +808,8 @@ def copy_conv_track_states_bf16(
         return
     cp_s = int(cp_size)
     cp_rpr = int(cp_rows_per_rank) if cp_s > 1 else 0
+    cp_ch = int(cp_chunks) if cp_s > 1 else 1
+    cp_bsh = _pow2_shift(cp_s * cp_rpr) if cp_ch > 1 else -1
     with torch.cuda.device(x.device):
         _launch_fn()
         stream = torch.cuda.current_stream(x.device).cuda_stream
@@ -789,6 +829,8 @@ def copy_conv_track_states_bf16(
             cp_s,
             _cp_shift(cp_s),
             cp_rpr,
+            cp_ch,
+            cp_bsh,
             1 if track_conv_indices.dtype == torch.int64 else 0,
             1 if conv_states_mask_indices.dtype == torch.int64 else 0,
             stream,

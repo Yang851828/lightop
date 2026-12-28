@@ -508,3 +508,131 @@ def test_causal_conv1d_and_state_copy_pool_bounds_guard(idx_dtype: torch.dtype) 
     torch.testing.assert_close(ssm_view[3], ssm_orig[0], rtol=0, atol=0)
     torch.testing.assert_close(ssm_view[1], ssm_orig[1], rtol=0, atol=0)
     torch.testing.assert_close(ssm_view[2], ssm_orig[2], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cp_size,cp_chunks,shard", [(8, 4, 16), (3, 3, 10)])
+@pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float32])
+def test_causal_conv1d_and_track_chunked_cp_rank_major_parity(
+    cp_size: int, cp_chunks: int, shard: int, w_dtype: torch.dtype
+) -> None:
+    """Chunked CP rank-major layout [chunks, cp_size, shard, C] must match
+    token-order causal_conv1d_varlen_bf16 and copy_conv_track_states_bf16
+    bit-for-bit."""
+    from lightop.attention import (
+        can_use_copy_conv_track_states_bf16,
+        copy_conv_track_states_bf16,
+    )
+
+    _require_gfx938()
+    dev = torch.device("cuda:0")
+    torch.manual_seed(700 + cp_size * 10 + cp_chunks)
+
+    total = cp_chunks * cp_size * shard
+    C = 192
+    splits = (64, 64, 64)
+    seq_lens = [total // 3, total // 3, total - 2 * (total // 3)]
+    qsl = torch.tensor(
+        [0, seq_lens[0], seq_lens[0] + seq_lens[1], total],
+        device=dev,
+        dtype=torch.int32,
+    )
+    cidx = torch.tensor([2, 0, 5], device=dev, dtype=torch.int32)
+    hi = torch.tensor([True, False, True], device=dev, dtype=torch.bool)
+
+    x_seq = torch.randn((total, C), device=dev, dtype=torch.bfloat16)
+    x_chunked = (
+        x_seq.view(cp_chunks, shard, cp_size, C)
+        .transpose(1, 2)
+        .reshape(total, C)
+        .contiguous()
+    )
+    w = torch.randn((C, 4), device=dev, dtype=w_dtype)
+    pool_ref = torch.randn((8, 3, C), device=dev, dtype=torch.bfloat16)
+    pool_chunked = pool_ref.clone()
+
+    assert not can_use_causal_conv1d_varlen_bf16(
+        x_chunked,
+        w,
+        None,
+        pool_chunked,
+        qsl,
+        cidx,
+        hi,
+        max(seq_lens),
+        splits=splits,
+        cp_size=1,
+        cp_rows_per_rank=0,
+        cp_chunks=2,
+    )
+    assert not can_use_causal_conv1d_varlen_bf16(
+        x_chunked,
+        w,
+        None,
+        pool_chunked,
+        qsl,
+        cidx,
+        hi,
+        max(seq_lens),
+        splits=splits,
+        cp_size=cp_size,
+        cp_rows_per_rank=shard,
+        cp_chunks=cp_chunks + 1,
+    )
+
+    q_ref, k_ref, v_ref = causal_conv1d_varlen_bf16(
+        x_seq, w, None, pool_ref, qsl, cidx, hi, max(seq_lens), splits=splits
+    )
+    q_ch, k_ch, v_ch = causal_conv1d_varlen_bf16(
+        x_chunked,
+        w,
+        None,
+        pool_chunked,
+        qsl,
+        cidx,
+        hi,
+        max(seq_lens),
+        splits=splits,
+        cp_size=cp_size,
+        cp_rows_per_rank=shard,
+        total_tokens=total,
+        cp_chunks=cp_chunks,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(q_ch, q_ref)
+    assert torch.equal(k_ch, k_ref)
+    assert torch.equal(v_ch, v_ref)
+    assert torch.equal(pool_chunked, pool_ref)
+
+    track_idx = torch.tensor(
+        [
+            [0, 1, 2],
+            [total // 2 - 2, total // 2 - 1, total // 2],
+            [total - 3, total - 2, total - 1],
+        ],
+        device=dev,
+        dtype=torch.int64,
+    )
+    dst_slots = torch.tensor([1, 4, 6], device=dev, dtype=torch.int32)
+    tpool_ref = torch.zeros((8, 3, C), device=dev, dtype=torch.bfloat16)
+    tpool_ch = torch.zeros((8, 3, C), device=dev, dtype=torch.bfloat16)
+    assert can_use_copy_conv_track_states_bf16(
+        x_chunked,
+        tpool_ch,
+        track_idx,
+        dst_slots,
+        cp_size=cp_size,
+        cp_rows_per_rank=shard,
+        cp_chunks=cp_chunks,
+    )
+    copy_conv_track_states_bf16(x_seq, tpool_ref, track_idx, dst_slots)
+    copy_conv_track_states_bf16(
+        x_chunked,
+        tpool_ch,
+        track_idx,
+        dst_slots,
+        cp_size=cp_size,
+        cp_rows_per_rank=shard,
+        cp_chunks=cp_chunks,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(tpool_ch, tpool_ref)

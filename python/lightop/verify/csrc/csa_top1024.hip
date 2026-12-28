@@ -59,6 +59,40 @@ __device__ __forceinline__ void matrix_copy(uint8_t *lds, const uint8_t *src) {
 #endif
 }
 
+// Each full FP8 key page is two consecutive 2 KiB tiles. Prepare both
+// descriptors before the single five-cycle wait. The caller waits for both
+// transfers before reading the wave's LDS slice.
+__device__ __forceinline__ void copy_key_page(uint8_t *dst, const uint8_t *src) {
+#if defined(__gfx938__)
+  auto describe = [](const uint8_t *ptr) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    return U4{static_cast<unsigned>(uniform(p)),
+              static_cast<unsigned>(uniform((p >> 32) & 0xffff)), 128u, 0u};
+  };
+  const U4 lo = describe(src), hi = describe(src + 2048);
+  const int base = uniform(reinterpret_cast<uintptr_t>(dst)) | 0x80000000u;
+  asm volatile("s_nop 4\n\t"
+               "matrix_load_128x16_b8 %0, %1, moffset:0 t lds\n\t"
+               "matrix_load_128x16_b8 %2, %3, moffset:0 t lds\n\t"
+               :: "s"(lo), "s"(base), "s"(hi), "s"(base + 2048)
+               : "memory");
+#endif
+}
+
+// Byte offsets let the four fragments share one LDS base. The transposed
+// layout is identical to transposed(), including the FP8 lane mapping.
+template <int Offset>
+__device__ __forceinline__ I4 read_fragment(uint8_t *ptr) {
+#if defined(__gfx938__)
+  using LdsInt = int __attribute__((address_space(3)));
+  auto *src = reinterpret_cast<LdsInt *>(reinterpret_cast<uintptr_t>(ptr));
+  return __builtin_bit_cast(
+      I4, __builtin_hcu_ds_read_matrix_trans_format_i8(src, Offset, 3, 1, 0));
+#else
+  return {};
+#endif
+}
+
 __device__ __forceinline__ I4 transposed(uint8_t *lds) {
   I4 value = {};
 #if defined(__gfx938__)
@@ -162,8 +196,12 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
     if (id < 0)
       return 0.f;
     auto kv = a.cache + id * a.page_stride;
-    matrix_copy(local, kv);
-    matrix_copy(local + 2048, kv + 2048);
+    if constexpr (Span == kLongSpan) {
+      copy_key_page(local, kv);
+    } else {
+      matrix_copy(local, kv);
+      matrix_copy(local + 2048, kv + 2048);
+    }
     return reinterpret_cast<const float *>(kv + 4096)[lane % 32];
   };
   auto page_id = [&](int t) {
@@ -189,10 +227,15 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
 
       Tile key[2];
       if (id >= 0) {
+        if constexpr (Span == kLongSpan) {
+          key[0] = Tile{{read_fragment<0>(local), read_fragment<1024>(local)}};
+          key[1] = Tile{{read_fragment<2048>(local), read_fragment<3072>(local)}};
+        } else {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          auto src = local + j * 2048;
-          key[j] = Tile{{transposed(src), transposed(src + 1024)}};
+          for (int j = 0; j < 2; ++j) {
+            auto src = local + j * 2048;
+            key[j] = Tile{{transposed(src), transposed(src + 1024)}};
+          }
         }
         WAIT("s_waitcnt lgkmcnt(0)");
       }

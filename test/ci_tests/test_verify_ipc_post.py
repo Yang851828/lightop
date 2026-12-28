@@ -82,6 +82,19 @@ class TestAgreement(unittest.TestCase):
                 launch.assert_called_once()
                 self.assertEqual(launch.call_args.args[-2:], (9, medium))
 
+    def test_full_row_balance(self):
+        # Equal longest lanes stay on the original grid. Only local full
+        # rows can use spare resident blocks, never the overflow helpers.
+        for rows in range(1, 65):
+            with self.subTest(rows=rows):
+                self.assertEqual(op._finish_grid(rows, op._MEDIUM, False), op._MEDIUM)
+                self.assertEqual(op._finish_grid(rows, op._WIDE, True), op._WIDE)
+                self.assertEqual(op._finish_grid(rows, op._NARROW, True), op._NARROW)
+                medium = max(len(range(i, rows, 8)) for i in range(8))
+                wide = max(len(range(i, rows, 9)) for i in range(9))
+                mode = op._finish_grid(rows, op._MEDIUM, True)
+                self.assertEqual(mode == op._WIDE, rows <= 56 and wide < medium)
+
     def test_reject_before_launch(self):
         with self.assertRaisesRegex(RuntimeError, "before graph capture"):
             self.choose(capture=True)
@@ -174,6 +187,81 @@ def _check_rows(comm, stream, meta, rank, rows, modes):
             dist.barrier()
 
 
+def _check_invalid_scalars(run, scalars, device_scalar):
+    # Reading a device scalar here would invalidate the capture.
+    case = unittest.TestCase()
+    with patch.object(op, "launch") as launch:
+        for i in range(len(scalars)):
+            for bad in (True, device_scalar):
+                params = list(scalars)
+                params[i] = bad
+                with case.assertRaisesRegex(ValueError, "Invalid TP4"):
+                    run(params)
+        launch.assert_not_called()
+
+
+def _check_finish(comm, stream, meta, rank, grid):
+    # Zero gate logits and a constant residual give exactly 0.5 for all
+    # gates. Choose the epsilons so the normalized activation rounds to 1.
+    finish = grid.prepare_finish(comm.device)
+    assert finish is not None
+    device = comm.device
+    weight = torch.zeros(8, 28672, device=device)
+    scale = torch.ones(2, device=device)
+    base = torch.zeros(8, device=device)
+    rms = torch.ones(7168, device=device, dtype=torch.bfloat16)
+    rms[0], rms[1], rms[2] = 127, 0.5, -1.5
+    wide = grid is op.ipc_post.wide_grid
+    limit = 63 if wide else 56
+    cu = torch.cuda.get_device_properties(device).multi_processor_count
+    assert finish.max_rows == (64 if not wide and cu == 64 else limit)
+    assert grid.prepare_finish(device, enable_tail=False).max_rows == limit
+    extended = grid.prepare_finish(device, enable_tail=True)
+    assert extended.max_rows == 64
+    finish = extended
+    scalars = (1e-6, 0.0, 2.0, 1e-6)
+    device_scalar = torch.tensor(1e-6, device=device)
+    for rows in (1, 7, 9, 18, 32, 36, 40, 42, 54, limit, *range(limit + 1, 66), 7):
+        pool = _pool_view(comm, "input", (4 * rows, 7168), torch.bfloat16)
+        pool.normal_()
+        residual = torch.ones_like(pool).view(rows, -1)
+        post = torch.zeros(rows, 4, device=device)
+
+        def run(params=scalars):
+            return finish(comm, pool, residual, post, weight, scale, base, rms, *params)
+
+        if rows > finish.max_rows:
+            with unittest.TestCase().assertRaises(ValueError):
+                run()
+            continue
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            if rows == 1:
+                _check_invalid_scalars(run, scalars, device_scalar)
+            outputs = run()
+        for sign in (1, -1):
+            residual.fill_(sign)
+            # A split peer must see the same signals and epoch as a fused peer.
+            before = _epochs(meta, stream)
+            if sign == 1 or rank == 0:
+                graph.replay()
+            else:
+                grid(comm._ptr, pool, residual, post, weight)
+            delta = _epochs(meta, stream) - before
+            assert (delta == 2).sum().item() == min(7 * rows, 63) * 9
+            if sign == 1 or rank == 0:
+                assert not finish.keywords['counts'].count_nonzero().item()
+                updated, y, gate, q, scales = outputs
+                assert torch.equal(updated, residual)
+                assert torch.equal(y, sign * rms.expand_as(y))
+                assert torch.all(gate == 1) and torch.all(scales == 1)
+                expected = sign * torch.tensor([127, 1, -2], device=device, dtype=torch.int8)
+                assert torch.equal(q[:, :3], expected.expand(rows, 3))
+                assert torch.all(q[:, 3:] == sign)
+            dist.barrier()
+
+
 def _worker(rank, store):
     torch.cuda.set_device(rank)
     torch.manual_seed(1280 + rank)
@@ -211,6 +299,8 @@ def _worker(rank, store):
             meta = _pool_view(comm, "meta", (1, aiter.meta_size() // 4), torch.int32)
             for rows in (1, 6, 7, 8, 9, 12, 13, 24, 36, 48, 65, 7):
                 _check_rows(comm, stream, meta, rank, rows, modes)
+            for grid in grids[1:]:
+                _check_finish(comm, stream, meta, rank, grid)
             stream.synchronize()
         dist.barrier()
     finally:

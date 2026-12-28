@@ -185,8 +185,15 @@ def _check_finish(comm, stream, meta, rank, grid):
     base = torch.zeros(8, device=device)
     rms = torch.ones(7168, device=device, dtype=torch.bfloat16)
     rms[0], rms[1], rms[2] = 127, 0.5, -1.5
-    assert finish.max_rows == (63 if grid is op.ipc_post.wide_grid else 56)
-    for rows in (1, 7, 9, 32, finish.max_rows, finish.max_rows + 1):
+    wide = grid is op.ipc_post.wide_grid
+    limit = 63 if wide else 56
+    cu = torch.cuda.get_device_properties(device).multi_processor_count
+    assert finish.max_rows == (64 if not wide and cu == 64 else limit)
+    assert grid.prepare_finish(device, enable_tail=False).max_rows == limit
+    extended = grid.prepare_finish(device, enable_tail=True)
+    assert extended.max_rows == 64
+    finish = extended
+    for rows in (1, 7, 9, 32, limit, *range(limit + 1, 66), 7):
         pool = _pool_view(comm, "input", (4 * rows, 7168), torch.bfloat16)
         pool.normal_()
         residual = torch.ones_like(pool).view(rows, -1)
@@ -217,6 +224,7 @@ def _check_finish(comm, stream, meta, rank, grid):
             delta = _epochs(meta, stream) - before
             assert (delta == 2).sum().item() == min(7 * rows, 63) * 9
             if sign == 1 or rank == 0:
+                assert not finish.keywords['counts'].count_nonzero().item()
                 updated, y, gate, q, scales = outputs
                 assert torch.equal(updated, residual)
                 assert torch.equal(y, sign * rms.expand_as(y))

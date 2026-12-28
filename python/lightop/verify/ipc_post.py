@@ -108,9 +108,11 @@ def _ipc_post(comm_ptr, hidden, residual, post, weight, *, mode):
     return updated, partial, squares
 
 
-def _prepare_finish(device, *, mode):
+def _prepare_finish(device, *, mode, enable_tail=None):
     """Prepare once per communicator and retain through its last graph replay.
 
+    enable_tail allows extra local readout blocks up to 64 rows. Defaults
+    to the qualified 64-CU grid. Other grids retain their previous limit.
     Requires the same exclusive, ordered stream as ipc_post. The counters
     are reset by the kernel. Do not share this binding between communicators.
     """
@@ -119,16 +121,25 @@ def _prepare_finish(device, *, mode):
             raise RuntimeError("Prepare the IPC finish before graph capture")
         if not _grid_support(device)[mode]:
             return None
+        lib = ipc_library("ipc_post.hip", finish=True)
+        max_rows = 63 if mode == _WIDE else 56
+        # Wide-grid tails need a separate hardware qualification.
+        if enable_tail is None:
+            enable_tail = (
+                mode == _MEDIUM
+                and torch.cuda.get_device_properties(device).multi_processor_count == 64
+            )
+        if enable_tail:
+            max_rows = lib.lightop_ihc_ipc_finish_capacity(mode)
         kernel = bind(
-            ipc_library("ipc_post.hip", finish=True),
+            lib,
             "lightop_ihc_ipc_post_finish",
             [PTR] * 16 + [INT, INT] + [ct.c_float] * 4,
         )
-        counts = torch.zeros(9, device=device, dtype=torch.int32)
+        # At most nine lanes, each with a ticket and an optional ready flag.
+        counts = torch.zeros(18, device=device, dtype=torch.int32)
         # Initialization can run on a different stream from graph capture.
         torch.cuda.current_stream().synchronize()
-    # A row needs one resident block after all seven partials arrive.
-    max_rows = 63 if mode == _WIDE else 56
     finish = partial(
         _post_finish, mode=mode, counts=counts, kernel=kernel, max_rows=max_rows
     )

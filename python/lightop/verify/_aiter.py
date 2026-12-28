@@ -10,9 +10,12 @@ def ipc_library(source):
     from aiter.jit.core import AITER_CSRC_DIR, CK_DIR
 
     header = Path(AITER_CSRC_DIR) / "include/custom_all_reduce.cuh"
+    headers = (SRC / "ihc_math.cuh", header)
+    if source == "ipc_post.hip":
+        headers += (SRC / "ipc_post_finish.cuh",)
     return library(
         SRC / source,
-        (SRC / "ihc_math.cuh", header),
+        headers,
         (
             f"-I{header.parent}",
             f"-I{CK_DIR}/include",

@@ -2,6 +2,7 @@
 // Use the registered IPC pool and per-block protocol of all_reduce_mhc_hip.cuh.
 // Never register a graph allocation on gfx938.
 #include "ihc_math.cuh"
+#include "ipc_post_finish.cuh"
 #include <custom_all_reduce.cuh>
 
 namespace {
@@ -24,11 +25,13 @@ constexpr int post_block_limit(int mode) {
   return kPostBlocks;
 }
 
+template <bool Fuse>
 __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
     aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
     int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
     const F4 *__restrict__ weight, B4 *__restrict__ updated,
-    float *__restrict__ partial, float *__restrict__ squares, int rows) {
+    float *__restrict__ partial, float *__restrict__ squares, int rows,
+    PostFinish z) {
   using P = opus::vector_t<opus::bf16_t, 4>;
   using A = opus::vector_t<float, 4>;
   __shared__ B4 cache[2][256];
@@ -43,12 +46,13 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
   // its own epoch since the communicator is shared with other collectives.
   const int peer = threadIdx.x & 3;
   const int signal_slot = blockIdx.x + (threadIdx.x / 4) * gridDim.x;
-  const bool signal = signal_slot < rows * kPostTiles && signal_slot < kSignalBlocks;
+  const bool signal =
+      signal_slot < rows * kPostTiles && signal_slot < kSignalBlocks;
   uint32_t start = 0;
   if (signal) {
     start = local->_flag[signal_slot] + 1;
-    __scoped_atomic_store_n(&signals.signals[peer]->start[signal_slot][rank], start,
-                            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_store_n(&signals.signals[peer]->start[signal_slot][rank],
+                            start, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
   // Projection weights are rank-local. Overlap those independent reads
   // with peer arrival, but keep IPC payload loads after the start barrier.
@@ -61,10 +65,10 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
   for (int i = 0; i < 4; ++i)
     inputs[i] = reinterpret_cast<const P *>(peers->ptrs[(rank + i) & 3]);
   if (signal) {
-    while (int32_t(
-               __scoped_atomic_load_n(&local->start[signal_slot][peer],
-                                      __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) -
-               start) < 0) {
+    while (int32_t(__scoped_atomic_load_n(&local->start[signal_slot][peer],
+                                          __ATOMIC_RELAXED,
+                                          __MEMORY_SCOPE_DEVICE) -
+                   start) < 0) {
     }
   }
   __syncthreads();
@@ -120,10 +124,40 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
       __syncthreads();
     }
   }
+  if constexpr (Fuse)
+    __threadfence();
   if (signal) {
     const uint32_t done = start + 1;
-    __scoped_atomic_store_n(&signals.signals[peer]->end[signal_slot][rank], done,
-                            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_store_n(&signals.signals[peer]->end[signal_slot][rank],
+                            done, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  }
+  if constexpr (Fuse) {
+    // A row spans seven blocks. Publish the partials before the last
+    // arrival releases the group. Reuse the counters only after this
+    // collective completes on the communicator's single ordered stream.
+    __shared__ unsigned ticket;
+    __syncthreads();
+    if (!threadIdx.x) {
+      unsigned *count = z.counts + lane;
+      unsigned prev = __hip_atomic_fetch_add(count, 1u, __ATOMIC_ACQ_REL,
+                                             __HIP_MEMORY_SCOPE_AGENT);
+      ticket = kPostTiles - 1 - prev;
+      if (prev == kPostTiles - 1)
+        __hip_atomic_store(count, 0u, __ATOMIC_RELEASE,
+                           __HIP_MEMORY_SCOPE_AGENT);
+      else if (lane + ticket * stride < rows)
+        while (__hip_atomic_load(count, __ATOMIC_ACQUIRE,
+                                 __HIP_MEMORY_SCOPE_AGENT)) {
+        }
+    }
+    __syncthreads();
+    // The selected grid has at least one CTA for every local row.
+    const int row = lane + ticket * stride;
+    if (row < rows)
+      finish_local(z, row, updated, partial, squares);
+  }
+  if (signal) {
+    const uint32_t done = start + 1;
     while (int32_t(__scoped_atomic_load_n(&local->end[signal_slot][peer],
                                           __ATOMIC_RELAXED,
                                           __MEMORY_SCOPE_DEVICE) -
@@ -137,27 +171,51 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
 
 extern "C" int lightop_ihc_ipc_post_max_blocks() { return aiter::kMaxBlocks; }
 
-extern "C" int lightop_ihc_ipc_post_rows(
-    aiter::CustomAllreduce *comm, void *pool, const B4 *residual,
-    const float *post, const F4 *weight, B4 *updated, float *partial,
-    float *squares, int rows, int grid_mode, hipStream_t stream) {
+extern "C" int lightop_ihc_ipc_post_rows(aiter::CustomAllreduce *comm,
+                                         void *pool, const B4 *residual,
+                                         const float *post, const F4 *weight,
+                                         B4 *updated, float *partial,
+                                         float *squares, int rows,
+                                         int grid_mode, hipStream_t stream) {
   if (rows < 1 || rows > INT32_MAX / (4 * D) || !comm ||
       comm->world_size_ != 4 || !comm->input_buffer.count(pool) || !residual ||
       !post || !weight || !updated || !partial || !squares)
     return hipErrorInvalidValue;
   const int limit = post_block_limit(grid_mode);
   const int blocks = rows * kPostTiles < limit ? rows * kPostTiles : limit;
-  ipc_post_reduce_rows<<<blocks, 1024, 0, stream>>>(
+  ipc_post_reduce_rows<false><<<blocks, 1024, 0, stream>>>(
       comm->get_buffer_RD(stream, pool), comm->sg_, comm->self_sg_, comm->rank_,
-      residual, post, weight, updated, partial, squares, rows);
+      residual, post, weight, updated, partial, squares, rows, {});
   return hipGetLastError();
 }
 
 extern "C" int lightop_ihc_ipc_post(aiter::CustomAllreduce *comm, void *pool,
-                                   const B4 *residual, const float *post,
-                                   const F4 *weight, B4 *updated,
-                                   float *partial, float *squares, int rows,
-                                   hipStream_t stream) {
+                                    const B4 *residual, const float *post,
+                                    const F4 *weight, B4 *updated,
+                                    float *partial, float *squares, int rows,
+                                    hipStream_t stream) {
   return lightop_ihc_ipc_post_rows(comm, pool, residual, post, weight, updated,
                                    partial, squares, rows, 0, stream);
+}
+
+extern "C" int lightop_ihc_ipc_post_finish(
+    aiter::CustomAllreduce *comm, void *pool, const B4 *residual,
+    const float *post, const F4 *weight, B4 *updated, float *partial,
+    float *squares, const float *scale, const float *base, const B8 *rms,
+    B8 *output, Q8 *quant, float *out_s, float *gate, unsigned *counts,
+    int rows, int grid_mode, float eps, float hc_eps, float mult,
+    float norm_eps, hipStream_t stream) {
+  const int limit = post_block_limit(grid_mode);
+  if (rows < 1 || rows > limit || limit < kMediumBlocks || !comm ||
+      comm->world_size_ != 4 || !comm->input_buffer.count(pool) || !residual ||
+      !post || !weight || !updated || !partial || !squares || !scale || !base ||
+      !rms || !output || !quant || !out_s || !gate || !counts)
+    return hipErrorInvalidValue;
+  const int blocks = rows * kPostTiles < limit ? rows * kPostTiles : limit;
+  PostFinish z = {scale, base,   rms, output, quant, out_s,
+                  gate,  counts, eps, hc_eps, mult,  norm_eps};
+  ipc_post_reduce_rows<true><<<blocks, 1024, 0, stream>>>(
+      comm->get_buffer_RD(stream, pool), comm->sg_, comm->self_sg_, comm->rank_,
+      residual, post, weight, updated, partial, squares, rows, z);
+  return hipGetLastError();
 }

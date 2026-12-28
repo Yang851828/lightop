@@ -174,6 +174,59 @@ def _check_rows(comm, stream, meta, rank, rows, modes):
             dist.barrier()
 
 
+def _check_finish(comm, stream, meta, rank, grid):
+    # Zero gate logits and a constant residual give exactly 0.5 for all
+    # gates. Choose the epsilons so the normalized activation rounds to 1.
+    finish = grid.prepare_finish(comm.device)
+    assert finish is not None
+    device = comm.device
+    weight = torch.zeros(8, 28672, device=device)
+    scale = torch.ones(2, device=device)
+    base = torch.zeros(8, device=device)
+    rms = torch.ones(7168, device=device, dtype=torch.bfloat16)
+    rms[0], rms[1], rms[2] = 127, 0.5, -1.5
+    assert finish.max_rows == (63 if grid is op.ipc_post.wide_grid else 56)
+    for rows in (1, 7, 9, 32, finish.max_rows, finish.max_rows + 1):
+        pool = _pool_view(comm, "input", (4 * rows, 7168), torch.bfloat16)
+        pool.normal_()
+        residual = torch.ones_like(pool).view(rows, -1)
+        post = torch.zeros(rows, 4, device=device)
+
+        def run():
+            return finish(
+                comm, pool, residual, post, weight, scale, base, rms,
+                1e-6, 0.0, 2.0, 1e-6,
+            )
+
+        if rows > finish.max_rows:
+            with unittest.TestCase().assertRaises(ValueError):
+                run()
+            continue
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            outputs = run()
+        for sign in (1, -1):
+            residual.fill_(sign)
+            # A split peer must see the same signals and epoch as a fused peer.
+            before = _epochs(meta, stream)
+            if sign == 1 or rank == 0:
+                graph.replay()
+            else:
+                grid(comm._ptr, pool, residual, post, weight)
+            delta = _epochs(meta, stream) - before
+            assert (delta == 2).sum().item() == min(7 * rows, 63) * 9
+            if sign == 1 or rank == 0:
+                updated, y, gate, q, scales = outputs
+                assert torch.equal(updated, residual)
+                assert torch.equal(y, sign * rms.expand_as(y))
+                assert torch.all(gate == 1) and torch.all(scales == 1)
+                expected = sign * torch.tensor([127, 1, -2], device=device, dtype=torch.int8)
+                assert torch.equal(q[:, :3], expected.expand(rows, 3))
+                assert torch.all(q[:, 3:] == sign)
+            dist.barrier()
+
+
 def _worker(rank, store):
     torch.cuda.set_device(rank)
     torch.manual_seed(1280 + rank)
@@ -211,6 +264,8 @@ def _worker(rank, store):
             meta = _pool_view(comm, "meta", (1, aiter.meta_size() // 4), torch.int32)
             for rows in (1, 6, 7, 8, 9, 12, 13, 24, 36, 48, 65, 7):
                 _check_rows(comm, stream, meta, rank, rows, modes)
+            for grid in grids[1:]:
+                _check_finish(comm, stream, meta, rank, grid)
             stream.synchronize()
         dist.barrier()
     finally:

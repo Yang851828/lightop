@@ -187,6 +187,19 @@ def _check_rows(comm, stream, meta, rank, rows, modes):
             dist.barrier()
 
 
+def _check_invalid_scalars(run, scalars, device_scalar):
+    # Reading a device scalar here would invalidate the capture.
+    case = unittest.TestCase()
+    with patch.object(op, "launch") as launch:
+        for i in range(len(scalars)):
+            for bad in (True, device_scalar):
+                params = list(scalars)
+                params[i] = bad
+                with case.assertRaisesRegex(ValueError, "Invalid TP4"):
+                    run(params)
+        launch.assert_not_called()
+
+
 def _check_finish(comm, stream, meta, rank, grid):
     # Zero gate logits and a constant residual give exactly 0.5 for all
     # gates. Choose the epsilons so the normalized activation rounds to 1.
@@ -206,17 +219,16 @@ def _check_finish(comm, stream, meta, rank, grid):
     extended = grid.prepare_finish(device, enable_tail=True)
     assert extended.max_rows == 64
     finish = extended
+    scalars = (1e-6, 0.0, 2.0, 1e-6)
+    device_scalar = torch.tensor(1e-6, device=device)
     for rows in (1, 7, 9, 18, 32, 36, 40, 42, 54, limit, *range(limit + 1, 66), 7):
         pool = _pool_view(comm, "input", (4 * rows, 7168), torch.bfloat16)
         pool.normal_()
         residual = torch.ones_like(pool).view(rows, -1)
         post = torch.zeros(rows, 4, device=device)
 
-        def run():
-            return finish(
-                comm, pool, residual, post, weight, scale, base, rms,
-                1e-6, 0.0, 2.0, 1e-6,
-            )
+        def run(params=scalars):
+            return finish(comm, pool, residual, post, weight, scale, base, rms, *params)
 
         if rows > finish.max_rows:
             with unittest.TestCase().assertRaises(ValueError):
@@ -225,6 +237,8 @@ def _check_finish(comm, stream, meta, rank, grid):
         run()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
+            if rows == 1:
+                _check_invalid_scalars(run, scalars, device_scalar)
             outputs = run()
         for sign in (1, -1):
             residual.fill_(sign)

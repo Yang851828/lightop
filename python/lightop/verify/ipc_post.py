@@ -206,7 +206,9 @@ def _post_finish(
         and tensor(base, d, torch.float32, (base.numel(),))
         and tensor(rms, d, torch.bfloat16, (7168,), 16)
         and all(
-            math.isfinite(x) and 0 <= x <= torch.finfo(torch.float32).max
+            type(x) in (float, int)
+            and math.isfinite(x)
+            and 0 <= x <= torch.finfo(torch.float32).max
             for x in (rms_eps, hc_eps, magnitude, norm_eps)
         )
         and rms_eps > 0

@@ -636,3 +636,33 @@ def test_causal_conv1d_and_track_chunked_cp_rank_major_parity(
     )
     torch.cuda.synchronize()
     assert torch.equal(tpool_ch, tpool_ref)
+
+
+@pytest.mark.parametrize("cp_size,cp_chunks", [(1, 1), (8, 4)])
+def test_kda_prefill_compact_grid(cp_size, cp_chunks) -> None:
+    """Compare the int32 fast path to the generic int64 slot kernel."""
+    _require_gfx938()
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if props.name != "BW1100" or props.multi_processor_count != 64:
+        pytest.skip("requires 64-CU BW1100")
+    x = torch.randn(32768, 4608, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(4608, 4, device=x.device, dtype=torch.float32)
+    seed = x.new_empty((6, 3, 4608)).normal_()
+    starts = torch.tensor([0, 1, 3, 35, len(x)], device=x.device, dtype=torch.int32)
+    prefix = torch.tensor([True, False, True, True], device=x.device)
+    slots = torch.tensor([4, 2, 1, 3], device=x.device, dtype=torch.int32)
+
+    def run(indices):
+        pool = seed.clone()
+        out = causal_conv1d_varlen_bf16(
+            x, w, None, pool, starts, indices, prefix, len(x) - 35,
+            splits=[1536] * 3,
+            cp_size=cp_size,
+            cp_chunks=cp_chunks,
+            cp_rows_per_rank=len(x) // (cp_size * cp_chunks) if cp_size > 1 else 0,
+            total_tokens=len(x),
+        )
+        return (*out, pool)
+
+    for actual, expected in zip(run(slots), run(slots.long()), strict=True):
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))

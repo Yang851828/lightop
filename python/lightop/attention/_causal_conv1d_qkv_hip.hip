@@ -19,6 +19,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 #include <hip/hip_runtime.h>
 
 namespace {
@@ -502,6 +504,127 @@ __global__ __launch_bounds__(256) void copy_ssm_slots_inplace_kernel(
   }
 }
 
+// Limit tuning to the device used to validate the 32-token tile.
+bool use_bw1100_tiles() {
+  int device;
+  if (hipGetDevice(&device) != hipSuccess)
+    return false;
+  static thread_local int last_device = -1;
+  static thread_local bool supported = false;
+  if (device != last_device) {
+    hipDeviceProp_t props{};
+    if (hipGetDeviceProperties(&props, device) != hipSuccess)
+      return false;
+    supported = props.multiProcessorCount == 64 &&
+                std::strcmp(props.name, "BW1100") == 0;
+    last_device = device;
+  }
+  return supported;
+}
+
+// GLM-XT KDA, FP32 taps, channel-last input. Keep the existing state kernel.
+// Each sequence owns [floor(start/T)+i, floor(end/T)+i+1), with <=1 empty tile.
+template <int T, int P, int Threads, bool CP>
+__global__ void glm_xt_prefill_tiles(
+    const uint32_t *__restrict__ x, const float *__restrict__ w,
+    const uint32_t *__restrict__ pool, const int32_t *__restrict__ starts,
+    const int32_t *__restrict__ ids, const bool *__restrict__ prefix,
+    uint32_t *__restrict__ oq, uint32_t *__restrict__ ok,
+    uint32_t *__restrict__ ov, int n, int batch, int64_t capacity, int stride,
+    int64_t slot_stride, int tap_stride, int shard) {
+  using Packed = uint32_t __attribute__((ext_vector_type(P)));
+  const int tile = blockIdx.y;
+  int seq = 0;
+  if (batch > 1) {
+#pragma unroll
+    for (int bit = 16; bit; bit >>= 1) {
+      const int mid = seq + bit;
+      if (mid < batch && starts[mid] / T + mid <= tile)
+        seq = mid;
+    }
+  }
+  const int start = starts[seq], end = starts[seq + 1];
+  if (start < 0 || end > n || start >= end)
+    return;
+  const int pos = (tile - start / T - seq) * T;
+  if (pos < 0 || pos >= end - start)
+    return;
+  const int row = start + pos;
+  const int c = (blockIdx.x * Threads + threadIdx.x) * P;
+  const int plane = c / 768;
+  auto *dst = (plane == 0 ? oq : plane == 1 ? ok : ov) + row * 768 + (c % 768);
+  auto physical = [=](int r) {
+    if constexpr (!CP)
+      return r;
+    // Eight rank-local shards per chunk, in sequence order within each shard.
+    const int within = r & (8 * shard - 1);
+    return r - within + (within & 7) * shard + (within >> 3);
+  };
+  Packed history[3] = {};
+  if (pos != 0) {
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      int off = physical(row - 3 + j) * stride + c;
+      history[j] = *reinterpret_cast<const Packed *>(x + off);
+    }
+  } else if (prefix[seq]) {
+    const int64_t slot = ids[seq];
+    if (slot >= 0 && slot < capacity) {
+#pragma unroll
+      for (int j = 0; j < 3; ++j)
+        history[j] = *reinterpret_cast<const Packed *>(
+            pool + slot * slot_stride + j * tap_stride + c);
+    }
+  }
+  float wt[2 * P][4];
+#pragma unroll
+  for (int j = 0; j < 2 * P; ++j)
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      wt[j][k] = w[(2 * c + j) * 4 + k];
+
+  auto process = [&](auto full) {
+#pragma unroll
+    for (int t = 0; t < T; t += 4) {
+      Packed in[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (full || row + t + i < end) {
+          const int off = physical(row + t + i) * stride + c;
+          in[i] = *reinterpret_cast<const Packed *>(x + off);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (full || row + t + i < end) {
+          Packed result;
+#pragma unroll
+          for (int p = 0; p < P; ++p) {
+            const float *a = wt[2 * p], *b = wt[2 * p + 1];
+            float l = fmaf(a[0], fp_lo(history[0][p]), 0.f);
+            float h = fmaf(b[0], fp_hi(history[0][p]), 0.f);
+            l = fmaf(a[1], fp_lo(history[1][p]), l);
+            h = fmaf(b[1], fp_hi(history[1][p]), h);
+            l = fmaf(a[2], fp_lo(history[2][p]), l);
+            h = fmaf(b[2], fp_hi(history[2][p]), h);
+            l = fmaf(a[3], fp_lo(in[i][p]), l);
+            h = fmaf(b[3], fp_hi(in[i][p]), h);
+            result[p] = pack_u32(fast_silu(l), fast_silu(h));
+            history[0][p] = history[1][p];
+            history[1][p] = history[2][p];
+            history[2][p] = in[i][p];
+          }
+          *reinterpret_cast<Packed *>(dst + (t + i) * 768) = result;
+        }
+      }
+    }
+  };
+  if (row + T <= end)
+    process(std::true_type{});
+  else
+    process(std::false_type{});
+}
+
 template <typename IdxT, bool WeightF32, bool ApplySilu, bool SplitQKV>
 int launch_impl(const void *x, const void *w, const void *bias, void *conv_pool,
                 const int32_t *qsl, const IdxT *cidx, const bool *has_init,
@@ -512,33 +635,73 @@ int launch_impl(const void *x, const void *w, const void *bias, void *conv_pool,
                 int num_seqs, int cp_size, int cp_shift, int cp_rows_per_rank,
                 int cp_chunks, int cp_block_shift, hipStream_t stream) {
   constexpr int kTTile = 32;
-  if constexpr (WeightF32) {
-    const int C_u2 = C_u4 * 2;
-    const dim3 grid_main((C_u2 + 63) / 64, (max_seq_len + kTTile - 1) / kTTile,
-                         num_seqs);
-    causal_conv1d_varlen_w4_f32w_kernel<IdxT, ApplySilu, SplitQKV, kTTile>
-        <<<grid_main, 64, 0, stream>>>(
-            static_cast<const U2 *>(x), static_cast<const float *>(w),
-            static_cast<const float *>(bias),
-            static_cast<const U2 *>(conv_pool), qsl, cidx, has_init,
-            static_cast<U2 *>(out_q), static_cast<U2 *>(out_k),
-            static_cast<U2 *>(out_v), C_u2, q_u4 * 2, k_u4 * 2, v_u4 * 2,
-            out_tokens, in_rows, pool_num_slots, x_row_u4 * 2, w_row_stride,
-            pool_slot_u4 * 2, pool_tap_u4 * 2, cp_size, cp_shift,
-            cp_rows_per_rank, cp_chunks, cp_block_shift);
-  } else {
-    const dim3 grid_main((C_u4 + 63) / 64, (max_seq_len + kTTile - 1) / kTTile,
-                         num_seqs);
-    causal_conv1d_varlen_w4_bf16w_kernel<IdxT, ApplySilu, SplitQKV, kTTile>
-        <<<grid_main, 64, 0, stream>>>(
-            static_cast<const U4 *>(x), static_cast<const uint16_t *>(w),
-            static_cast<const uint16_t *>(bias),
-            static_cast<const U4 *>(conv_pool), qsl, cidx, has_init,
-            static_cast<U4 *>(out_q), static_cast<U4 *>(out_k),
-            static_cast<U4 *>(out_v), C_u4, q_u4, k_u4, v_u4, out_tokens,
-            in_rows, pool_num_slots, x_row_u4, w_row_stride, pool_slot_u4,
-            pool_tap_u4, cp_size, cp_shift, cp_rows_per_rank, cp_chunks,
-            cp_block_shift);
+  bool fast = false;
+  if constexpr (WeightF32 && SplitQKV && ApplySilu &&
+                std::is_same_v<IdxT, int32_t>) {
+    if (((uintptr_t(x) | uintptr_t(conv_pool) | uintptr_t(out_q) |
+          uintptr_t(out_k) | uintptr_t(out_v)) &
+         15) == 0 &&
+        !bias && conv_pool && cidx && has_init && pool_num_slots > 0 &&
+        C_u4 == 576 && q_u4 == 192 && k_u4 == 192 && v_u4 == 192 &&
+        w_row_stride == 4 && x_row_u4 == C_u4 && pool_tap_u4 == C_u4 &&
+        num_seqs > 0 && num_seqs <= 32 && out_tokens == in_rows &&
+        (out_tokens == 32768 || out_tokens == 131072 || out_tokens == 262144) &&
+        (cp_size == 1 ||
+         (cp_size == 8 && (cp_chunks == 1 || cp_chunks == 4) &&
+          cp_rows_per_rank > 0 &&
+          (cp_rows_per_rank & (cp_rows_per_rank - 1)) == 0 &&
+          int64_t(cp_rows_per_rank) * 8 * cp_chunks == in_rows)) &&
+        use_bw1100_tiles()) {
+      constexpr int Steps = 32, Pairs = 4, Threads = 64;
+      const dim3 blocks(2304 / (Threads * Pairs),
+                        out_tokens / Steps + num_seqs);
+      auto launch = [&](auto cp) {
+        glm_xt_prefill_tiles<Steps, Pairs, Threads, decltype(cp)::value>
+            <<<blocks, Threads, 0, stream>>>(
+                static_cast<const uint32_t *>(x), static_cast<const float *>(w),
+                static_cast<const uint32_t *>(conv_pool), qsl, cidx, has_init,
+                static_cast<uint32_t *>(out_q), static_cast<uint32_t *>(out_k),
+                static_cast<uint32_t *>(out_v), out_tokens, num_seqs,
+                pool_num_slots, x_row_u4 * 4, pool_slot_u4 * 4, pool_tap_u4 * 4,
+                cp_rows_per_rank);
+      };
+      if (cp_size == 1)
+        launch(std::false_type{});
+      else
+        launch(std::true_type{});
+      fast = true;
+    }
+  }
+
+  if (!fast) {
+    if constexpr (WeightF32) {
+      const int C_u2 = C_u4 * 2;
+      const dim3 grid_main((C_u2 + 63) / 64, (max_seq_len + kTTile - 1) / kTTile,
+                           num_seqs);
+      causal_conv1d_varlen_w4_f32w_kernel<IdxT, ApplySilu, SplitQKV, kTTile>
+          <<<grid_main, 64, 0, stream>>>(
+              static_cast<const U2 *>(x), static_cast<const float *>(w),
+              static_cast<const float *>(bias),
+              static_cast<const U2 *>(conv_pool), qsl, cidx, has_init,
+              static_cast<U2 *>(out_q), static_cast<U2 *>(out_k),
+              static_cast<U2 *>(out_v), C_u2, q_u4 * 2, k_u4 * 2, v_u4 * 2,
+              out_tokens, in_rows, pool_num_slots, x_row_u4 * 2, w_row_stride,
+              pool_slot_u4 * 2, pool_tap_u4 * 2, cp_size, cp_shift,
+              cp_rows_per_rank, cp_chunks, cp_block_shift);
+    } else {
+      const dim3 grid_main((C_u4 + 63) / 64, (max_seq_len + kTTile - 1) / kTTile,
+                           num_seqs);
+      causal_conv1d_varlen_w4_bf16w_kernel<IdxT, ApplySilu, SplitQKV, kTTile>
+          <<<grid_main, 64, 0, stream>>>(
+              static_cast<const U4 *>(x), static_cast<const uint16_t *>(w),
+              static_cast<const uint16_t *>(bias),
+              static_cast<const U4 *>(conv_pool), qsl, cidx, has_init,
+              static_cast<U4 *>(out_q), static_cast<U4 *>(out_k),
+              static_cast<U4 *>(out_v), C_u4, q_u4, k_u4, v_u4, out_tokens,
+              in_rows, pool_num_slots, x_row_u4, w_row_stride, pool_slot_u4,
+              pool_tap_u4, cp_size, cp_shift, cp_rows_per_rank, cp_chunks,
+              cp_block_shift);
+    }
   }
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {

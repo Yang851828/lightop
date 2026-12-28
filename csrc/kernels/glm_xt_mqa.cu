@@ -606,17 +606,23 @@ __global__ __launch_bounds__(256) void xt_mqa_causal(MqaFp8Params p){
 template<int PackedColumns>
 int run_xt_score(const uint8_t *q, const uint8_t *k, const float *w, const float *scale,
                       float *out, int padded_m, int n, int prefix, int batch, hipStream_t stream) {
+    if constexpr (PackedColumns != 0) {
+        if (n != PackedColumns) return hipErrorInvalidValue;
+    }
     if (padded_m % 64 || n % 256 || n <= 0 || padded_m <= 0 || batch <= 0) return -1;
     MqaFp8Params p{};
     p.q=q; p.kv=k; p.weights=w; p.kv_scale=scale; p.out=out;
     p.m=padded_m; p.n=n; p.d=128; p.h=64; p.weights_stride_m=64; p.out_stride_m=n+512;
     p.bounds_reserved=prefix;
-    // The compact store writes four floats. Other alignments use the generic epilogue.
-    if (n == cached_tail::columns && padded_m == cached_tail::rows &&
-        prefix == cached_tail::prefix && (reinterpret_cast<uintptr_t>(out) & 15u) == 0)
-        xt_mqa_causal<<<dim3(cached_tail::total + cached_tail::key_tiles, 1, batch),256,0,stream>>>(p);
-    else
-        xt_mqa<PackedColumns><<<dim3(n/256,padded_m/64,batch),256,0,stream>>>(p);
+    if constexpr (PackedColumns == 0) {
+        // The compact causal kernel reads scalar weights and writes four floats at a time.
+        if (n == cached_tail::columns && padded_m == cached_tail::rows &&
+            prefix == cached_tail::prefix && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+            xt_mqa_causal<<<dim3(cached_tail::total + cached_tail::key_tiles, 1, batch),256,0,stream>>>(p);
+            return int(hipGetLastError());
+        }
+    }
+    xt_mqa<PackedColumns><<<dim3(n/256,padded_m/64,batch),256,0,stream>>>(p);
     return int(hipGetLastError());
 }
 template<bool Packed>

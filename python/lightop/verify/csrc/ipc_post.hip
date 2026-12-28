@@ -2,7 +2,9 @@
 // Use the registered IPC pool and per-block protocol of all_reduce_mhc_hip.cuh.
 // Never register a graph allocation on gfx938.
 #include "ihc_math.cuh"
+#ifdef LIGHTOP_IPC_POST_FINISH
 #include "ipc_post_finish.cuh"
+#endif
 #include <custom_all_reduce.cuh>
 
 namespace {
@@ -25,13 +27,22 @@ constexpr int post_block_limit(int mode) {
   return kPostBlocks;
 }
 
-template <bool Fuse>
-__device__ __forceinline__ void ipc_post_impl(
+// Build one entry per JIT module. The split kernel keeps the original
+// argument layout and does not require the optional finish implementation.
+#ifdef LIGHTOP_IPC_POST_FINISH
+__global__ __launch_bounds__(1024) void ipc_post_finish_rows(
     aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
     int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
     const F4 *__restrict__ weight, B4 *__restrict__ updated,
     float *__restrict__ partial, float *__restrict__ squares, int rows,
     PostFinish z) {
+#else
+__global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
+    aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
+    int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
+    const F4 *__restrict__ weight, B4 *__restrict__ updated,
+    float *__restrict__ partial, float *__restrict__ squares, int rows) {
+#endif
   using P = opus::vector_t<opus::bf16_t, 4>;
   using A = opus::vector_t<float, 4>;
   __shared__ B4 cache[2][256];
@@ -123,14 +134,16 @@ __device__ __forceinline__ void ipc_post_impl(
       __syncthreads();
     }
   }
-  if constexpr (Fuse)
-    __threadfence();
+#ifdef LIGHTOP_IPC_POST_FINISH
+  __threadfence();
+#endif
   if (signal) {
     const uint32_t done = start + 1;
-    __scoped_atomic_store_n(&signals.signals[peer]->end[signal_slot][rank],
-                            done, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_store_n(&signals.signals[peer]->end[signal_slot][rank], done,
+                            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
-  if constexpr (Fuse) {
+#ifdef LIGHTOP_IPC_POST_FINISH
+  {
     // A row spans seven blocks. Publish the partials before the last
     // arrival releases the group. Reuse the counters only after this
     // collective completes on the communicator's single ordered stream.
@@ -155,6 +168,7 @@ __device__ __forceinline__ void ipc_post_impl(
     if (row < rows)
       finish_local(z, row, updated, partial, squares);
   }
+#endif
   if (signal) {
     const uint32_t done = start + 1;
     while (int32_t(__scoped_atomic_load_n(&local->end[signal_slot][peer],
@@ -166,28 +180,9 @@ __device__ __forceinline__ void ipc_post_impl(
       local->_flag[signal_slot] = done;
   }
 }
-
-// Keep the original kernel name and argument layout for split callers.
-__global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
-    aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
-    int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
-    const F4 *__restrict__ weight, B4 *__restrict__ updated,
-    float *__restrict__ partial, float *__restrict__ squares, int rows) {
-  ipc_post_impl<false>(peers, signals, local, rank, residual, post, weight,
-                       updated, partial, squares, rows, {});
-}
-
-__global__ __launch_bounds__(1024) void ipc_post_finish_rows(
-    aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
-    int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
-    const F4 *__restrict__ weight, B4 *__restrict__ updated,
-    float *__restrict__ partial, float *__restrict__ squares, int rows,
-    PostFinish z) {
-  ipc_post_impl<true>(peers, signals, local, rank, residual, post, weight,
-                      updated, partial, squares, rows, z);
-}
 } // namespace
 
+#ifndef LIGHTOP_IPC_POST_FINISH
 extern "C" int lightop_ihc_ipc_post_max_blocks() { return aiter::kMaxBlocks; }
 
 extern "C" int lightop_ihc_ipc_post_rows(
@@ -214,7 +209,7 @@ extern "C" int lightop_ihc_ipc_post(aiter::CustomAllreduce *comm, void *pool,
   return lightop_ihc_ipc_post_rows(comm, pool, residual, post, weight, updated,
                                    partial, squares, rows, 0, stream);
 }
-
+#else
 extern "C" int lightop_ihc_ipc_post_finish(
     aiter::CustomAllreduce *comm, void *pool, const B4 *residual,
     const float *post, const F4 *weight, B4 *updated, float *partial,
@@ -236,3 +231,4 @@ extern "C" int lightop_ihc_ipc_post_finish(
       residual, post, weight, updated, partial, squares, rows, z);
   return hipGetLastError();
 }
+#endif

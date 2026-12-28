@@ -120,7 +120,7 @@ def _prepare_finish(device, *, mode):
         if not _grid_support(device)[mode]:
             return None
         kernel = bind(
-            ipc_library("ipc_post.hip"),
+            ipc_library("ipc_post.hip", finish=True),
             "lightop_ihc_ipc_post_finish",
             [PTR] * 16 + [INT, INT] + [ct.c_float] * 4,
         )

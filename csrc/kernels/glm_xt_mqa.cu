@@ -24,6 +24,11 @@ namespace lightop {
 namespace glm_xt_mqa_detail {
 using namespace lightop::mqa_fp8;
 
+// A 256K request has up to 128K compressed keys. The last partial
+// request can omit the final 256-key tile.
+constexpr int FullColumns = 131072;
+constexpr int TrimmedColumns = FullColumns - 256;
+
 // packed_clamp.py mode 51 helper: head weights have already been scaled by
 // 2^25 in the output-padding prepass. Extreme coefficients select Fast=false.
 template<bool Fast>
@@ -126,7 +131,8 @@ __device__ __forceinline__ int2 reordered_tile() {
                      base + within % count);
 }
 template <bool is_even_m, bool is_even_n, int AlignN = 4, bool HasBounds = false,
-          bool CleanLogits = false, bool UnitScale = false, bool Fast = false, bool Compact = false, bool FinalRows = false>
+          bool CleanLogits = false, bool UnitScale = false, bool Fast = false, bool Compact = false,
+          bool FinalRows = false, bool Packed = false>
 __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
     static_assert(!FinalRows || (Compact && !UnitScale && !CleanLogits));
     constexpr int64_t HeadDim = 128;
@@ -227,57 +233,91 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
         asm volatile("s_nop 0\n\tmatrix_load_128x16_b8 %0, %1, moffset:%2 t r lds"
                      :: "s"(d),"s"(dest),"n"(relative*128) : "memory");
     };
-    // Eight heads share one padded output row. Each head has 64 consecutive weights.
-    const I4 weight_descriptor=WeightBufferLoad::make_descriptor(p.out+m0*p.out_stride_m+p.n);
-    const uint32_t weight_offset=(row_wave*32+lane%32)*4;
-    auto weight_byte_offset=[&](int h){return uint32_t((h/8)*p.out_stride_m+(h%8)*64)*4;};
-    float current_weight, pending_weight = 0;
+    // Both layouts live entirely in the existing 512-column row padding.
+    // Packed lanes read two row weights, each repeated for a packed FMA.
+    using Weight = std::conditional_t<Packed, F4, float>;
+    const I4 weight_descriptor = WeightBufferLoad::make_descriptor(p.out + m0 * p.out_stride_m + p.n);
+    auto load_weight = [&](int h) -> Weight {
+        if constexpr (Packed) {
+            const uint32_t lane_bytes = (row_wave * 16 + lane % 16) * sizeof(F4);
+            const uint32_t head_bytes = ((h / 4) * p.out_stride_m + (h % 4) * 128) * sizeof(float);
+            F4 v;
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
+                         : "=&v"(v) : "v"(lane_bytes), "s"(weight_descriptor), "s"(head_bytes)
+                         : "memory");
+            return v;
+        } else {
+            const uint32_t lane_bytes = (row_wave * 32 + lane % 32) * sizeof(float);
+            const uint32_t head_bytes = ((h / 8) * p.out_stride_m + (h % 8) * 64) * sizeof(float);
+            return WeightBufferLoad::load(weight_descriptor, lane_bytes, head_bytes);
+        }
+    };
+    auto wait_weight = [](Weight &v) {
+        if constexpr (Packed) {
+            __builtin_hcu_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0)" : "+v"(v) : : "memory");
+            __builtin_hcu_sched_barrier(0);
+        } else {
+            finish_weight(v);
+        }
+    };
     load_query(0,0,std::integral_constant<int,0>{});
-    current_weight = WeightBufferLoad::load(weight_descriptor, weight_offset, 0);
-    finish_weight(current_weight);
+    Weight current_weight = load_weight(0), pending_weight = {};
+    wait_weight(current_weight);
     barrier();
 
+    // Keep the two MMAC/activation constants in VGPRs across loop iterations.
+    F2 down = {0x1p-25f, 0x1p-25f};
+    F4 zreg = {};
+    if constexpr (Packed && Fast)
+        asm volatile("" : "+v"(down), "+v"(zreg));
     F4 sums[2][key_tiles_per_wave] = {};
     auto compute_head = [&](int head, int stage, auto relative) {
         // The preceding WG barrier published this head's Q. Read its first
-        // M16 and shuffle the ready W before next-head GMEM address work.
+        // M16 and select the ready weights before issuing the next load.
         // Matrix DS and shuffle retain compiler-managed waits. MMAC uses
         // independent inline outputs with independent C/D; Q stays double buffered.
         I4 queries[2][2];
-        float weights[2];
-        const float source_weight=current_weight;
+        F2 weights[2];
+        const Weight source_weight = current_weight;
+        auto get_pair = [&](auto tag) -> F2 {
+            constexpr int half = decltype(tag)::value;
+            if constexpr (Packed) {
+                return half == 0 ? source_weight.xy : source_weight.zw;
+            } else {
+                const float w = __int_as_float(__builtin_amdgcn_ds_swizzle(
+                    __float_as_int(source_weight), half == 0 ? 15 : 15 | (16 << 5)));
+                return F2{w, w};
+            }
+        };
         const int first_m=row_wave*2;
         const uint32_t q_stage = shared_base + stage * 8192 + first_m * 2048;
         queries[0][0] = MLS128x16B8::ds_read_format<0>(q_stage);
         queries[0][1] = MLS128x16B8::ds_read_format<1024>(q_stage);
-        weights[0] = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(source_weight), 15));
+        weights[0] = get_pair(std::integral_constant<int, 0>{});
         __builtin_hcu_sched_barrier(0);
 
         // Prefetch the next head's Q into the other LDS stage and its
-        // per-row W into a pending VGPR. The current head uses current_weight;
+        // per-row weights into VGPRs. The current head uses current_weight.
         // the VM drain below completes pending_weight before it is rotated.
         const int next_head = (head + 1) & (heads - 1);
         const bool needs_next = !Compact || head + 1 < heads;
         if (needs_next) {
             load_query(next_head,stage^1,relative);
-            pending_weight = WeightBufferLoad::load(
-                weight_descriptor, weight_offset, weight_byte_offset(next_head));
+            pending_weight = load_weight(next_head);
         }
 
         // Immediate DS offsets let all four M16 reads share the stage's M0.
         auto compute_m16 = [&](auto m_tag) {
             constexpr int m16 = decltype(m_tag)::value;
             const int current = m16 & 1;
-            const F2 weight_pair = {weights[current], weights[current]};
+            const F2 weight_pair = weights[current];
 
             if constexpr (Fast) {
-                const F2 down = {0x1p-25f, 0x1p-25f};
-                const F4 zreg = {};
                 if (m16 < 1) {
                     queries[current ^ 1][0] = MLS128x16B8::ds_read_format<2048>(q_stage);
                     queries[current ^ 1][1] = MLS128x16B8::ds_read_format<3072>(q_stage);
-                    weights[current ^ 1] = __int_as_float(
-                        __builtin_amdgcn_ds_swizzle(__float_as_int(source_weight), 15 | (16 << 5)));
+                    weights[current ^ 1] = get_pair(std::integral_constant<int, 1>{});
                     __builtin_hcu_sched_barrier(0);
                 }
                 // Finish the first tile, then interleave its two packed ReLUs
@@ -334,8 +374,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
                     if (m16 < 1 && n16 == 0) {
                         queries[current ^ 1][0] = MLS128x16B8::ds_read_format<2048>(q_stage);
                         queries[current ^ 1][1] = MLS128x16B8::ds_read_format<3072>(q_stage);
-                        weights[current ^ 1] = __int_as_float(
-                            __builtin_amdgcn_ds_swizzle(__float_as_int(source_weight), 15 | (16 << 5)));
+                        weights[current ^ 1] = get_pair(std::integral_constant<int, 1>{});
                         __builtin_hcu_sched_barrier(0);
                     }
                     dots[0]=mmac<0>(queries[current][1],kv[n16+0][1],dots[0]);
@@ -353,7 +392,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
 
 
         if (needs_next) {
-            finish_weight(pending_weight);
+            wait_weight(pending_weight);
             barrier();
             current_weight = pending_weight;
         }
@@ -488,6 +527,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
 }
 
 
+template<bool Packed>
 __global__ void xt_prepare_head_weights(const float *weights, float *out, int m, int n) {
     const int64_t first_row = int64_t(blockIdx.y) * m + blockIdx.x * 64;
     const auto *input = reinterpret_cast<const float4 *>(weights + first_row * 64);
@@ -508,17 +548,31 @@ __global__ void xt_prepare_head_weights(const float *weights, float *out, int m,
     }
     // Keep the unscaled path if any coefficient could overflow under multiplication by 2^25.
     const int extreme = __syncthreads_or(largest > __float_as_uint(0x1.fffffep102f));
-    for (int j = threadIdx.x; j < 4096; j += blockDim.x) {
-        const int head = j / 64;
-        const int row = j % 64;
-        const int64_t storage_row = first_row + head / 8;
-        const int column = n + (head % 8) * 64 + row;
-        out[storage_row * (n + 512) + column] = extreme ? tile[row][head] : tile[row][head] * 0x1p25f;
+    if constexpr (Packed) {
+        // Four heads per padded row, 16 rows per 64-query block. The guard
+        // flag is still in row 63. Each lane consumes rows r and r + 16.
+        for (int j = threadIdx.x; j < 2048; j += blockDim.x) {
+            const int head = j / 32;
+            const int row = (j / 16 % 2) * 32 + j % 16;
+            const int64_t storage_row = first_row + head / 4;
+            const int column = n + (head % 4) * 128 + (j % 32) * 4;
+            const float a = extreme ? tile[row][head] : tile[row][head] * 0x1p25f;
+            const float b = extreme ? tile[row + 16][head] : tile[row + 16][head] * 0x1p25f;
+            *reinterpret_cast<F4 *>(out + storage_row * (n + 512) + column) = F4{a, a, b, b};
+        }
+    } else {
+        for (int j = threadIdx.x; j < 4096; j += blockDim.x) {
+            const int head = j / 64;
+            const int row = j % 64;
+            const int64_t storage_row = first_row + head / 8;
+            const int column = n + (head % 8) * 64 + row;
+            out[storage_row * (n + 512) + column] = extreme ? tile[row][head] : tile[row][head] * 0x1p25f;
+        }
     }
     if (threadIdx.x == 0)
         out[(first_row + 63) * (n + 512) + n + 511] = float(extreme);
 }
-template<bool Compact, bool FinalRows = false>
+template<bool Compact, bool FinalRows = false, bool Packed = false>
 __device__ __forceinline__ void compute_tile(MqaFp8Params p,uint8_t* tile) {
 
     if constexpr (Compact) {
@@ -528,14 +582,19 @@ __device__ __forceinline__ void compute_tile(MqaFp8Params p,uint8_t* tile) {
     }
     int64_t row=int64_t(blockIdx.z)*p.m+(FinalRows ? int64_t(cached_tail::query_tiles) : int64_t(reordered_tile<Compact>().y))*64;
     if(p.out[(row+63)*p.out_stride_m+p.n+511]!=0.f)
-        mqa_fp8_body<true,true,4,false,false,false,false,Compact,FinalRows>(p,tile);
+        mqa_fp8_body<true,true,4,false,false,false,false,Compact,FinalRows,Packed>(p,tile);
     else
-        mqa_fp8_body<true,true,4,false,false,false,true,Compact,FinalRows>(p,tile);
+        mqa_fp8_body<true,true,4,false,false,false,true,Compact,FinalRows,Packed>(p,tile);
 
 }
+template<int PackedColumns>
 __global__ __launch_bounds__(256) void xt_mqa(MqaFp8Params p){
     __shared__ __align__(256) uint8_t tile[16384];
-    compute_tile<false>(p,tile);
+    if constexpr (PackedColumns != 0) {
+        p.n = PackedColumns;
+        p.out_stride_m = PackedColumns + 512;
+    }
+    compute_tile<false, false, PackedColumns != 0>(p,tile);
 }
 __global__ __launch_bounds__(256) void xt_mqa_causal(MqaFp8Params p){
     __shared__ __align__(256) uint8_t tile[16384];
@@ -544,32 +603,41 @@ __global__ __launch_bounds__(256) void xt_mqa_causal(MqaFp8Params p){
     else
         compute_tile<true>(p, tile);
 }
+template<int PackedColumns>
 int run_xt_score(const uint8_t *q, const uint8_t *k, const float *w, const float *scale,
                       float *out, int padded_m, int n, int prefix, int batch, hipStream_t stream) {
+    if constexpr (PackedColumns != 0) {
+        if (n != PackedColumns) return hipErrorInvalidValue;
+    }
     if (padded_m % 64 || n % 256 || n <= 0 || padded_m <= 0 || batch <= 0) return -1;
     MqaFp8Params p{};
     p.q=q; p.kv=k; p.weights=w; p.kv_scale=scale; p.out=out;
     p.m=padded_m; p.n=n; p.d=128; p.h=64; p.weights_stride_m=64; p.out_stride_m=n+512;
     p.bounds_reserved=prefix;
-    // The compact store writes four floats. Other alignments use the generic epilogue.
-    if (n == cached_tail::columns && padded_m == cached_tail::rows &&
-        prefix == cached_tail::prefix && (reinterpret_cast<uintptr_t>(out) & 15u) == 0)
-        xt_mqa_causal<<<dim3(cached_tail::total + cached_tail::key_tiles, 1, batch),256,0,stream>>>(p);
-    else
-        xt_mqa<<<dim3(n/256,padded_m/64,batch),256,0,stream>>>(p);
+    if constexpr (PackedColumns == 0) {
+        // The compact causal kernel reads scalar weights and writes four floats at a time.
+        if (n == cached_tail::columns && padded_m == cached_tail::rows &&
+            prefix == cached_tail::prefix && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+            xt_mqa_causal<<<dim3(cached_tail::total + cached_tail::key_tiles, 1, batch),256,0,stream>>>(p);
+            return int(hipGetLastError());
+        }
+    }
+    xt_mqa<PackedColumns><<<dim3(n/256,padded_m/64,batch),256,0,stream>>>(p);
     return int(hipGetLastError());
 }
+template<bool Packed>
 int run_xt_guard(const uint8_t*q,const uint8_t*k,const float*w,const float*scale,float*out,
                             int m,int n,int prefix,int batch,hipStream_t stream) {
     if(m <= 0 || m % 64 || n <= 0 || n % 256 || batch <= 0)return hipErrorInvalidValue;
-    xt_prepare_head_weights<<<dim3(m/64,batch),256,0,stream>>>(w,out,m,n);
+    xt_prepare_head_weights<Packed><<<dim3(m/64,batch),256,0,stream>>>(w,out,m,n);
     return hipGetLastError();
 }
+template<int PackedColumns>
 int run_xt(const uint8_t*q,const uint8_t*k,const float*w,const float*scale,float*out,
                       int m,int n,int prefix,int batch,hipStream_t stream) {
-    int status=run_xt_guard(q,k,w,scale,out,m,n,prefix,batch,stream);
+    int status=run_xt_guard<PackedColumns != 0>(q,k,w,scale,out,m,n,prefix,batch,stream);
     if(status)return status;
-    return run_xt_score(q,k,w,scale,out,m,n,prefix,batch,stream);
+    return run_xt_score<PackedColumns>(q,k,w,scale,out,m,n,prefix,batch,stream);
 }
 
 }
@@ -599,7 +667,15 @@ at::Tensor logits(const at::Tensor& q,const at::Tensor& keys,
  TORCH_CHECK(!(m==6592 && n==65536 && prefix==124518 && tail>6554),"compact MQA defines only the 6554 logical tail rows");
  auto out=at::empty({b,m,n+512},weights.options());
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
- int rc=lightop::glm_xt_mqa_detail::run_xt(reinterpret_cast<const uint8_t*>(q.data_ptr()),
+ // The public scorer also supports causal, compact-tail and smaller cases.
+ // Keep those on their original layout and pair preparation with its reader.
+ using namespace lightop::glm_xt_mqa_detail;
+ auto run = run_xt<0>;
+ if (properties.multiProcessorCount == 64 && m >= 128 && prefix >= 2 * n) {
+     if (n == FullColumns) run = run_xt<FullColumns>;
+     if (n == TrimmedColumns) run = run_xt<TrimmedColumns>;
+ }
+ int rc=run(reinterpret_cast<const uint8_t*>(q.data_ptr()),
    reinterpret_cast<const uint8_t*>(keys.data_ptr()),weights.data_ptr<float>(),scale.data_ptr<float>(),
    out.data_ptr<float>(),m,n,prefix,b,at::cuda::getCurrentCUDAStream());
  TORCH_CHECK(rc==hipSuccess,"MQA HIP launch failed: ",hipGetErrorString(static_cast<hipError_t>(rc)));

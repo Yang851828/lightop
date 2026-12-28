@@ -11,7 +11,8 @@ import torch
 def api():
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires HCU")
-    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx938"):
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if not props.gcnArchName.startswith("gfx938"):
         pytest.skip("requires gfx938")
     from lightop.attention import glm_xt_mqa_prefill_logits
 
@@ -117,12 +118,57 @@ def test_cpu_fallback():
 def test_other_device_stream(api):
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two visible devices")
-    torch.cuda.set_device(0)
-    args = inputs(device="cuda:1")
-    stream = torch.cuda.Stream(device=1)
-    stream.wait_stream(torch.cuda.current_stream(1))
+    current = torch.cuda.current_device()
+    other = (current + 1) % torch.cuda.device_count()
+    args = inputs(device=f"cuda:{other}")
+    stream = torch.cuda.Stream(device=other)
+    stream.wait_stream(torch.cuda.current_stream(other))
     with torch.cuda.stream(stream):
         out = api(*args, prefix=512, native=True)
     stream.synchronize()
-    assert torch.cuda.current_device() == 0
+    assert torch.cuda.current_device() == current
     torch.testing.assert_close(out, reference(*args), rtol=3e-4, atol=2e-5)
+
+
+@pytest.mark.parametrize("n", [130816, 131072])
+def test_256k_prefill_weight_layout(api, n):
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if props.multi_processor_count != 64:
+        pytest.skip("requires the 64 CU prefill specialization")
+    m = 192
+    q, k, w, scale = inputs(b=2, m=m, n=n)
+    # Only the second 64-row tile in batch zero needs unscaled weights.
+    w[0, 64, 63] = 1e31
+    w[1, 31, 0] = -1e-30
+    args = q, k, w, scale
+    # For prefix 2*n-1, even row zero sees all n keys. This runs the
+    # original causal layout with exactly the same defined output.
+    ref = api(*args, prefix=2 * n - 1, tail=m - 3, native=True)
+    actual = api(*args, prefix=2 * n, tail=m - 3, native=True)
+    assert actual.shape == (2, m - 3, n)
+    assert actual.stride() == (m * (n + 512), n + 512, 1)
+    assert torch.equal(actual, ref)
+
+    rows = [0, 15, 16, 31, 32, 47, 48, 63, 64, 95, 127, 128, m - 4]
+    cols = [0, 3, 16, 255, 256, n - 2, n - 1]
+    expected = reference(
+        q.float()[:, rows], k.float()[:, cols], w[:, rows], scale[:, cols]
+    )
+    torch.testing.assert_close(actual[:, rows][:, :, cols], expected, rtol=3e-4, atol=2e-5)
+
+
+def test_256k_prefill_graph(api):
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if props.multi_processor_count != 64:
+        pytest.skip("requires the 64 CU prefill specialization")
+    m, n = 128, 131072
+    args = inputs(m=m, n=n)
+    for _ in range(3):
+        api(*args, prefix=2 * n, native=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = api(*args, prefix=2 * n, native=True)
+    args[2].normal_()
+    graph.replay()
+    expected = api(*args, prefix=2 * n - 1, native=True)
+    assert torch.equal(actual, expected)

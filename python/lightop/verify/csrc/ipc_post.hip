@@ -30,8 +30,9 @@ constexpr int post_block_limit(int mode) {
 // Build one entry per JIT module. The split kernel keeps the original
 // argument layout and does not require the optional finish implementation.
 #ifdef LIGHTOP_IPC_POST_FINISH
+namespace reduce_scatter {
 template <int Producers = 0>
-__global__ __launch_bounds__(1024) void ipc_post_finish_rows(
+__global__ __launch_bounds__(1024) void megaihc(
     aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
     int rank, const B4 *__restrict__ residual, const float *__restrict__ post,
     const F4 *__restrict__ weight, B4 *__restrict__ updated,
@@ -227,6 +228,9 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
       local->_flag[signal_slot] = done;
   }
 }
+#ifdef LIGHTOP_IPC_POST_FINISH
+} // namespace reduce_scatter
+#endif
 } // namespace
 
 #ifndef LIGHTOP_IPC_POST_FINISH
@@ -261,11 +265,21 @@ namespace {
 template <int Producers> bool can_launch_tail(int cus) {
   int active = 0;
   return hipOccupancyMaxActiveBlocksPerMultiprocessor(
-             &active, ipc_post_finish_rows<Producers>, 1024, 0) == hipSuccess &&
+             &active, reduce_scatter::megaihc<Producers>, 1024, 0) == hipSuccess &&
          active > 0 && cus >= 64;
 }
 
 } // namespace
+
+// The number of producers can increase without adding logical signal slots.
+// Only the full-row kernel has been qualified for 63 producers on 64 CUs.
+extern "C" int lightop_ihc_ipc_full_row_residency() {
+  int active = 0;
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &active, reduce_scatter::megaihc<>, 1024, 0) != hipSuccess)
+    return 0;
+  return active;
+}
 
 // Query once at setup, before capture. All normal kernels use the old ABI.
 extern "C" int lightop_ihc_ipc_finish_capacity(int mode) {
@@ -297,15 +311,15 @@ extern "C" int lightop_ihc_ipc_post_finish(
                   gate,  counts, eps, hc_eps, mult,  norm_eps};
   auto *peers = comm->get_buffer_RD(stream, pool);
   if (rows > limit && limit == kMediumBlocks)
-    ipc_post_finish_rows<kMediumBlocks><<<rows, 1024, 0, stream>>>(
+    reduce_scatter::megaihc<kMediumBlocks><<<rows, 1024, 0, stream>>>(
         peers, comm->sg_, comm->self_sg_, comm->rank_, residual, post, weight,
         updated, partial, squares, rows, z);
   else if (rows > limit)
-    ipc_post_finish_rows<kWideBlocks><<<rows, 1024, 0, stream>>>(
+    reduce_scatter::megaihc<kWideBlocks><<<rows, 1024, 0, stream>>>(
         peers, comm->sg_, comm->self_sg_, comm->rank_, residual, post, weight,
         updated, partial, squares, rows, z);
   else
-    ipc_post_finish_rows<><<<blocks, 1024, 0, stream>>>(
+    reduce_scatter::megaihc<><<<blocks, 1024, 0, stream>>>(
         peers, comm->sg_, comm->self_sg_, comm->rank_, residual, post, weight,
         updated, partial, squares, rows, z);
   return hipGetLastError();

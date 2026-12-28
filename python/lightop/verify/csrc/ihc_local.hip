@@ -3,10 +3,11 @@
 #include "ipc_post_finish.cuh"
 
 namespace {
+namespace local {
 // Map each block to one to four 1024-column splits of a local row.
 // Inactive waves must still participate in the barriers and final readout.
 template <int Groups>
-__global__ __launch_bounds__(1024) void ihc_local_post_finish(
+__global__ __launch_bounds__(1024) void megaihc(
     const B4 *hidden, const B4 *residual, const float *post, const F4 *weight,
     B4 *updated, float *partial, float *squares, PostFinish z) {
   constexpr int kTiles = (Splits + Groups - 1) / Groups;
@@ -72,6 +73,7 @@ __global__ __launch_bounds__(1024) void ihc_local_post_finish(
     return;
   finish_local(z, row, updated, partial, squares);
 }
+} // namespace local
 } // namespace
 
 extern "C" int lightop_ihc_local_post_finish(
@@ -88,7 +90,7 @@ extern "C" int lightop_ihc_local_post_finish(
                         gate,  counts, eps, hc_eps, mult,  norm_eps};
   auto run = [&]<int G>() {
     const int blocks = rows * ((Splits + G - 1) / G);
-    ihc_local_post_finish<G><<<blocks, 1024, 0, stream>>>(
+    local::megaihc<G><<<blocks, 1024, 0, stream>>>(
         hidden, residual, post, weight, updated, partial, squares, z);
   };
   switch (groups) {

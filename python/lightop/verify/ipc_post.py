@@ -108,6 +108,16 @@ def _ipc_post(comm_ptr, hidden, residual, post, weight, *, mode):
     return updated, partial, squares
 
 
+def _finish_grid(rows, mode, balance):
+    # Seven column tiles share a row lane. Growing from eight lanes to
+    # nine is useful only if it shortens the longest lane. Keep overflow
+    # on the separately qualified tail path.
+    if balance and mode == _MEDIUM and rows <= 56:
+        if (rows + 8) // 9 < (rows + 7) // 8:
+            return _WIDE
+    return mode
+
+
 def _prepare_finish(device, *, mode, enable_tail=None):
     """Prepare once per communicator and retain through its last graph replay.
 
@@ -131,6 +141,12 @@ def _prepare_finish(device, *, mode, enable_tail=None):
             )
         if enable_tail:
             max_rows = lib.lightop_ihc_ipc_finish_capacity(mode)
+        balance = (
+            mode == _MEDIUM
+            and max_rows == 64
+            and torch.cuda.get_device_properties(device).multi_processor_count == 64
+            and lib.lightop_ihc_ipc_full_row_residency() > 0
+        )
         kernel = bind(
             lib,
             "lightop_ihc_ipc_post_finish",
@@ -141,7 +157,12 @@ def _prepare_finish(device, *, mode, enable_tail=None):
         # Initialization can run on a different stream from graph capture.
         torch.cuda.current_stream().synchronize()
     finish = partial(
-        _post_finish, mode=mode, counts=counts, kernel=kernel, max_rows=max_rows
+        _post_finish,
+        mode=mode,
+        counts=counts,
+        kernel=kernel,
+        max_rows=max_rows,
+        balance=balance,
     )
     finish.max_rows = max_rows
     return finish
@@ -165,6 +186,7 @@ def _post_finish(
     counts,
     kernel,
     max_rows,
+    balance,
 ):
     """Consume a direct O projection, then emit the local BF16 and INT8 FFN inputs."""
     rows, d = _validate(comm._ptr, hidden, residual, post, weight)
@@ -221,7 +243,7 @@ def _post_finish(
             comm._ptr,
             *(t.data_ptr() for t in args),
             rows,
-            mode,
+            _finish_grid(rows, mode, balance),
             rms_eps,
             hc_eps,
             magnitude,

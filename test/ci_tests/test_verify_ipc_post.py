@@ -82,6 +82,19 @@ class TestAgreement(unittest.TestCase):
                 launch.assert_called_once()
                 self.assertEqual(launch.call_args.args[-2:], (9, medium))
 
+    def test_full_row_balance(self):
+        # Equal longest lanes stay on the original grid. Only local full
+        # rows can use spare resident blocks, never the overflow helpers.
+        for rows in range(1, 65):
+            with self.subTest(rows=rows):
+                self.assertEqual(op._finish_grid(rows, op._MEDIUM, False), op._MEDIUM)
+                self.assertEqual(op._finish_grid(rows, op._WIDE, True), op._WIDE)
+                self.assertEqual(op._finish_grid(rows, op._NARROW, True), op._NARROW)
+                medium = max(len(range(i, rows, 8)) for i in range(8))
+                wide = max(len(range(i, rows, 9)) for i in range(9))
+                mode = op._finish_grid(rows, op._MEDIUM, True)
+                self.assertEqual(mode == op._WIDE, rows <= 56 and wide < medium)
+
     def test_reject_before_launch(self):
         with self.assertRaisesRegex(RuntimeError, "before graph capture"):
             self.choose(capture=True)
@@ -193,7 +206,7 @@ def _check_finish(comm, stream, meta, rank, grid):
     extended = grid.prepare_finish(device, enable_tail=True)
     assert extended.max_rows == 64
     finish = extended
-    for rows in (1, 7, 9, 32, limit, *range(limit + 1, 66), 7):
+    for rows in (1, 7, 9, 18, 32, 36, 40, 42, 54, limit, *range(limit + 1, 66), 7):
         pool = _pool_view(comm, "input", (4 * rows, 7168), torch.bfloat16)
         pool.normal_()
         residual = torch.ones_like(pool).view(rows, -1)

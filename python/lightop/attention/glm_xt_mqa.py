@@ -8,7 +8,7 @@ from ..norm.glm_xt_ihc import _native_ready
 
 
 def glm_xt_mqa_prefill_logits(
-    q, keys, weights, key_scale, *, prefix=0, tail=None, native=False
+    q, keys, weights, key_scale, *, prefix=0, tail=None, native=False, cp_stride=1
 ):
     """Return FP32 [B,tail,N] ratio-2 causal logits from quantized Q/K.
 
@@ -43,8 +43,10 @@ def glm_xt_mqa_prefill_logits(
         or prefix < 0
         or type(tail) is not int
         or not 0 <= tail <= m
+        or type(cp_stride) is not int
+        or cp_stride not in (1, 2, 4, 8, 16)
     ):
-        raise ValueError("prefix must be nonnegative and tail must lie in [0,M]")
+        raise ValueError("prefix must be nonnegative, tail in [0,M], cp_stride in (1,2,4,8,16)")
     if not b or not tail or not n:
         return weights.new_empty((b, tail, n))
     if (
@@ -62,7 +64,7 @@ def glm_xt_mqa_prefill_logits(
         fn = getattr(op, "glm_xt_mqa_prefill_logits", None)
         if fn is None:
             raise RuntimeError("rebuild LightOp to enable GLM-XT native MQA")
-        return fn(q, keys, weights, key_scale, prefix, tail)
+        return fn(q, keys, weights, key_scale, prefix, tail, cp_stride) if cp_stride != 1 else fn(q, keys, weights, key_scale, prefix, tail)
     # Bound temporary storage by row/key tiles; no [B,M,H,N] allocation.
     output = weights.new_empty((b, tail, n))
     k = keys.float()

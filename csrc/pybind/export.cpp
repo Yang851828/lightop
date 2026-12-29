@@ -57,7 +57,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("glm_xt_mqa_prefill_logits", &lightop::glm_xt_mqa::logits,
         py::arg("q"), py::arg("keys"), py::arg("weights"), py::arg("key_scale"),
-        py::arg("prefix"), py::arg("tail"));
+        py::arg("prefix"), py::arg("tail"), py::arg("cp_stride") = 1);
 }
 
 #elif defined(LIGHTOP_GLM_XT_KDA_ONLY)
@@ -2652,7 +2652,7 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("glm_xt_kda", &lightop::glm_xt_kda::forward);
   m.def("glm_xt_mqa_prefill_logits", &lightop::glm_xt_mqa::logits,
         py::arg("q"), py::arg("keys"), py::arg("weights"), py::arg("key_scale"),
-        py::arg("prefix"), py::arg("tail"));
+        py::arg("prefix"), py::arg("tail"), py::arg("cp_stride") = 1);
   m.def("glm_xt_csa_prefix_cache_", &lightop::glm_xt_csa::prefix_cache);
   m.def("glm_xt_csa_compress", &lightop::glm_xt_csa::compress,
         py::arg("kv"), py::arg("gate"), py::arg("ape"), py::arg("weight"),

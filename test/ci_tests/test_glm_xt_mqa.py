@@ -172,3 +172,42 @@ def test_256k_prefill_graph(api):
     graph.replay()
     expected = api(*args, prefix=2 * n - 1, native=True)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "m,n,prefix,tail,cp_stride",
+    [
+        # Compact causal scheduler (total_active < q_tiles * k_tiles)
+        (256, 1024, 0, 256, 1),
+        (256, 1024, 0, 256, 8),
+        (256, 1024, 512, 245, 8),
+        (128, 1024, 1024, 128, 8),
+        # Full-grid fallback (total_active == q_tiles * k_tiles) across CP2/4/8/16 & odd prefix
+        (64, 1024, 1280, 64, 1),
+        (64, 1024, 1280, 64, 8),
+        (128, 1024, 1280, 128, 8),
+        (64, 512, 0, 64, 16),
+        (64, 512, 128, 53, 8),
+        (64, 512, 384, 64, 4),
+        (64, 512, 400, 64, 2),
+        (64, 512, 401, 61, 2),
+        (64, 16384, 32000, 64, 8),
+        (64, 16384, 32007, 64, 8),
+    ],
+)
+def test_cp_stride_causal_full_matrix(api, m, n, prefix, tail, cp_stride):
+    # Pre-poison allocator buffer to catch any omitted tile write inside valid causal range.
+    poison = torch.full((1, m, n + 512), -12345.0, device="cuda")
+    del poison
+    args = inputs(1, m, n)
+    out = api(*args, prefix=prefix, tail=tail, native=True, cp_stride=cp_stride)
+    ref = reference(*args)[:, :tail]
+    widths = ((prefix + torch.arange(tail, device="cuda") * cp_stride + 1) // 2).clamp(max=n)
+    valid = torch.arange(n, device="cuda")[None, :] < widths[:, None]
+    assert valid.any()
+    torch.testing.assert_close(
+        out[0][valid],
+        ref[0][valid],
+        rtol=3e-4,
+        atol=2e-5,
+    )

@@ -321,3 +321,56 @@ def test_csa_gather_compress_fp8_validation_and_graph(head_dim: int) -> None:
     torch.cuda.synchronize()
     torch.testing.assert_close(g_cache.view(torch.uint8), ref2.view(torch.uint8), rtol=0, atol=0)
     assert not torch.equal(ref1.view(torch.uint8), ref2.view(torch.uint8))
+
+
+@pytest.mark.parametrize("head_dim", [128, 512])
+def test_csa_gather_compress_fp8_ape_4byte_aligned(head_dim: int) -> None:
+    """Ensure 4-byte-aligned (non-16B-aligned) ape falls back safely with exact accuracy."""
+    _require_gfx938()
+    torch.manual_seed(404 + head_dim)
+    nblk = 128
+    idx = torch.arange(nblk, device="cuda", dtype=torch.int64)
+    z = lambda n: torch.zeros(n, device="cuda", dtype=torch.int64)
+    inputs = torch.randn((nblk * 2, 4 * head_dim), device="cuda", dtype=torch.bfloat16)
+    ring = torch.randn((2, 3, 4 * head_dim), device="cuda", dtype=torch.bfloat16)
+    ape_backing = torch.randn((4 * head_dim + 1,), device="cuda", dtype=torch.float32) * 0.1
+    ape_unaligned = ape_backing[1:].view(4, head_dim)
+    assert ape_unaligned.is_contiguous() and ape_unaligned.data_ptr() % 16 == 4
+    w = torch.ones((head_dim,), device="cuda", dtype=torch.float32)
+    if head_dim == 512:
+        cache_u = torch.empty((nblk, 512), device="cuda", dtype=torch.float8_e4m3fn)
+        cache_a = torch.empty((nblk, 512), device="cuda", dtype=torch.float8_e4m3fn)
+    else:
+        cache_u = torch.empty((nblk // 64, 64 * 132), device="cuda", dtype=torch.uint8)
+        cache_a = torch.empty((nblk // 64, 64 * 132), device="cuda", dtype=torch.uint8)
+    args = (idx * 2 + 1, z(nblk), z(1), z(1), z(1), inputs, ring)
+    assert can_use_csa_gather_compress_fp8(*args, ape_unaligned, w, 1e-6, cache_u, idx, head_dim=head_dim)
+    csa_gather_compress_fp8(*args, ape_unaligned, w, 1e-6, cache_u, idx, head_dim=head_dim)
+    csa_gather_compress_fp8(*args, ape_unaligned.clone(), w, 1e-6, cache_a, idx, head_dim=head_dim)
+    torch.cuda.synchronize()
+    assert torch.equal(cache_u.view(torch.uint8), cache_a.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "seed,row,weighted", [(855, 3379, False), (856, 1558, False), (854, 19216, True)]
+)
+def test_d128_scale_rounding(seed: int, row: int, weighted: bool) -> None:
+    _require_gfx938()
+    torch.manual_seed(seed)
+    d = 128
+    x = torch.randn(65536, 4 * d, device="cuda", dtype=torch.bfloat16)
+    ring = torch.randn(2, 3, 4 * d, device="cuda", dtype=torch.bfloat16)
+    ape = torch.randn(4, d, device="cuda", dtype=torch.float32) * 0.1
+    weight = (
+        torch.randn(d, device="cuda", dtype=torch.float32) * 0.5 + 1.0
+        if weighted
+        else torch.ones(d, device="cuda")
+    )
+    zero = torch.zeros(1, device="cuda", dtype=torch.int32)
+    block = x[2 * row - 2 : 2 * row + 2]
+    args = (zero + 3, zero, zero, zero, zero, block, ring, ape, weight, 1e-6)
+    ref_scale = _ref_gather_compress_fp8(*args, d)[1]
+    output = torch.empty(1, 64 * 132, device="cuda", dtype=torch.uint8)
+    csa_gather_compress_fp8(*args, output, zero, head_dim=d)
+    got = output[0, 64 * 128 : 64 * 128 + 4].view(torch.float32).cpu()
+    torch.testing.assert_close(got, ref_scale, rtol=1e-5, atol=1e-6)

@@ -87,10 +87,20 @@ class TestTop1024Bitmap(unittest.TestCase):
             scales = underflow.clone()
             scales[ids[:count - 64]] = 1.0625
             check(f"count{count}", scales)
-        # Underflow without enough ties at the bucket floor needs a full vote.
+        # The 64 sampled winners and the unsampled gap fit together in LDS.
         gap = underflow.clone()
         gap[ids[-2048:]] = 1.015625
         check("underflow_gap", gap)
+        check("single_underflow_gap", gap, single=True)
+        # Overflow the list in the lowest digit, just above the excluded floor.
+        huge_gap = underflow.clone()
+        huge_gap[ids[-8192:]] = 1.0 + 2**-23
+        check("underflow_huge_gap", huge_gap)
+        # Negative keys reverse magnitude. The floor is one ULP above -1.125.
+        negative_gap = torch.full_like(underflow, -1.125 + 2**-23)
+        negative_gap.view(-1, 128)[:16, :4] = -1.0625
+        negative_gap[ids[-2048:]] = -1.09375
+        check("negative_underflow_gap", negative_gap)
         # A partial last wave supplies the final winner. Poison the padding.
         tail = torch.ones(width)
         tail.view(-1, 128)[:24, :4] = 1.03125

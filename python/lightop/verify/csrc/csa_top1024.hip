@@ -708,6 +708,21 @@ __device__ __forceinline__ unsigned sample_bound(
   return lo;
 }
 
+// Only matching lanes participate, including in a partial final wave.
+template <unsigned Words, unsigned Capacity>
+__device__ __forceinline__ void append_candidate(Scratch<Words, Capacity> &sm,
+                                                 unsigned v, unsigned col) {
+  const auto mask = __ballot(1);
+  unsigned rank = __builtin_amdgcn_mbcnt_lo(unsigned(mask), 0);
+  rank = __builtin_amdgcn_mbcnt_hi(unsigned(mask >> 32), rank);
+  unsigned start = 0;
+  if (!rank)
+    start = atomicAdd(&sm.size, unsigned(__popcll(mask)));
+  const unsigned pos = __builtin_amdgcn_readfirstlane(start) + rank;
+  if (pos < Capacity)
+    sm.candidates[pos] = {v, col};
+}
+
 // One reservation per wave for 16K columns. Pipeline the next vector loads
 // while all lanes, including those with no hits, scan the current chunk.
 template <unsigned Words, unsigned Capacity>
@@ -772,23 +787,86 @@ collect_sampled(Scratch<Words, Capacity> &sm, const float *row, int n,
   // The partial chunk can end within a wave. Rank just its live hits.
   if (full < n) {
     visit_keys<true>(row + full, n - full, [&](unsigned v, unsigned col) {
-      if (v >= bound) {
-        const auto mask = __ballot(1);
-        unsigned rank = __builtin_amdgcn_mbcnt_lo(unsigned(mask), 0);
-        rank = __builtin_amdgcn_mbcnt_hi(unsigned(mask >> 32), rank);
-        unsigned start = 0;
-        if (!rank)
-          start = atomicAdd(&sm.size, unsigned(__popcll(mask)));
-        const unsigned pos = __builtin_amdgcn_readfirstlane(start) + rank;
-        if (pos < Capacity)
-          sm.candidates[pos] = {v, full + col};
-      }
+      if (v >= bound)
+        append_candidate(sm, v, full + col);
     });
   }
   __syncthreads();
   const unsigned size = sm.size;
   __syncthreads();
   return size;
+}
+
+// Keep the sampled list and fill only the gap. Count and vote even after
+// the list overflows so the first radix digit is always exact.
+template <bool PositiveFloor, unsigned Words, unsigned Capacity>
+__device__ __forceinline__ void
+recover_underflow(Scratch<Words, Capacity> &sm, const float *row, int n,
+                  unsigned lo, unsigned hi, unsigned bound, int shift,
+                  unsigned &greater, unsigned &equal) {
+  constexpr int batch = 4;
+  constexpr int step = 4 * kBins;
+  constexpr int chunk = batch * step;
+  const unsigned t = threadIdx.x;
+  sm.hist[t] = 0;
+  __syncthreads();
+
+  auto recover = [&](unsigned v, unsigned col) {
+    if (v > lo) {
+      ++greater;
+      if (v <= hi)
+        add_votes(sm.hist, (v >> shift) & 1023u);
+      if (v < bound)
+        append_candidate(sm, v, col);
+    }
+  };
+  const int full = n / chunk * chunk;
+  F4 next[batch];
+#pragma unroll
+  for (int k = 0; k < batch; ++k)
+    if (full)
+      next[k] = *reinterpret_cast<const F4 *>(row + 4 * t + k * step);
+  for (int base = 0; base < full; base += chunk) {
+    const int j = base + 4 * t;
+    F4 values[batch];
+#pragma unroll
+    for (int k = 0; k < batch; ++k) {
+      values[k] = next[k];
+      if (base + chunk < full)
+        next[k] = *reinterpret_cast<const F4 *>(row + j + chunk + k * step);
+    }
+    U4 keys[batch];
+    unsigned hits = 0;
+#pragma unroll
+    for (int k = 0; k < batch; ++k) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const unsigned v = candidate_key(values[k][i], PositiveFloor);
+        keys[k][i] = v;
+        equal += v == lo;
+        hits += v > lo;
+      }
+    }
+    // Skip all divergent votes and reservations for an empty wave.
+    if (__any(hits)) {
+#pragma unroll
+      for (int k = 0; k < batch; ++k) {
+#pragma unroll 1
+        for (int i = 0; i < 4; ++i)
+          recover(keys[k][i], unsigned(j + k * step + i));
+      }
+    }
+  }
+#pragma unroll 1
+  for (int j = full + 4 * t; j < n; j += step) {
+    const F4 values = *reinterpret_cast<const F4 *>(row + j);
+#pragma unroll 1
+    for (int i = 0; i < 4 && j + i < n; ++i) {
+      const unsigned v = candidate_key(values[i], PositiveFloor);
+      equal += v == lo;
+      recover(v, unsigned(j + i));
+    }
+  }
 }
 
 // Unpack each tile before summing. A whole row can overflow either half.
@@ -835,11 +913,21 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   unsigned hi = cut == 639 ? ~0u : csa_pair::lower_bound_key(cut + 1) - 1;
   unsigned kept = 0;
   int shift = csa_pair::tail(cut) ? 20 : 10;
+  auto refine = [&]() __attribute__((always_inline)) {
+    find_cut(sm, sm.hist[kBins - 1 - t], sm.need);
+    // Intersect with the previous interval. The lowest digit can start
+    // below a sampled bound or at a bucket floor we already excluded.
+    const unsigned digit_floor =
+        (lo & (~1023u << shift)) | (sm.bucket << shift);
+    lo = max(lo, digit_floor);
+    hi = min(hi, digit_floor | ((1u << shift) - 1));
+  };
   if (Staged && (kK - sm.need) + sm.population > capacity && lo != hi) {
-    // This branch is block-uniform. Finish reading cut before reusing sm.bucket.
+    // Finish reading cut across the block before reusing sm.bucket.
     __syncthreads();
     bool ties = false;
-    unsigned bound = __builtin_amdgcn_readfirstlane(
+    bool underflow = false;
+    const unsigned bound = __builtin_amdgcn_readfirstlane(
         sample_bound(sm, row, n, lo, hi, shift, capacity, ties));
     if (!ties && bound > lo) {
       const unsigned size = collect_sampled(sm, row, n, bound);
@@ -850,38 +938,54 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
       } else if (size >= kK) {
         kept = size;
       } else {
-        // A sparse sample hit can sit above a plateau at the bucket floor.
-        // Verify it exactly, retaining the original vote if it misses.
-        bound = lo;
-        ties = true;
+        underflow = true;
       }
     }
-    if (ties) {
-      // A large sampled plateau may straddle K. Verify both sides before
-      // letting the windowed bitmap apply the low-index tie break.
+    if (ties || underflow) {
       unsigned greater = 0, equal = 0;
-      auto count_keys = [&](unsigned v, unsigned) {
-        greater += v > bound;
-        equal += v == bound;
-      };
-      if (bound > 0x80000000u)
-        visit_keys<Staged, true>(row, n, count_keys);
-      else
-        visit_keys<Staged>(row, n, count_keys);
-      const unsigned above = prefix(sm, greater) + greater;
+      if (ties) {
+        // A sampled plateau needs only an exact count on both sides.
+        auto count_keys = [&](unsigned v, unsigned) {
+          greater += v > bound;
+          equal += v == bound;
+        };
+        if (bound > 0x80000000u)
+          visit_keys<Staged, true>(row, n, count_keys);
+        else
+          visit_keys<Staged>(row, n, count_keys);
+      } else if (lo > 0x80000000u) {
+        recover_underflow<true>(sm, row, n, lo, hi, bound, shift, greater,
+                                equal);
+      } else {
+        recover_underflow<false>(sm, row, n, lo, hi, bound, shift, greater,
+                                 equal);
+      }
+      greater += prefix(sm, greater);
       __syncthreads();
-      const unsigned same = prefix(sm, equal) + equal;
+      equal += prefix(sm, equal);
+      // Borrow two bitmap words until publication. Preserve the reservation
+      // count in sm.size and the full histogram for an overflowing gap.
       if (t == kBins - 1) {
-        sm.size = above;
-        sm.bucket = same;
+        sm.greater[0] = greater;
+        sm.equal[0] = equal;
       }
       __syncthreads();
-      if (sm.size < kK && sm.size + sm.bucket >= kK) {
-        lo = hi = bound;
+      const unsigned above = sm.greater[0], same = sm.equal[0];
+      if (above < kK && above + same >= kK) {
+        if (ties)
+          lo = bound;
+        hi = lo;
         if (t == 0) {
-          sm.need = kK - sm.size;
-          sm.population = sm.bucket;
+          sm.need = kK - above;
+          sm.population = same;
         }
+      } else if (underflow && above >= kK) {
+        ++lo;
+        if (above <= capacity && sm.size == above)
+          kept = above;
+        // Recovery already voted over (old lo, hi], excluding higher buckets.
+        refine();
+        shift -= 10;
       }
       __syncthreads();
     }
@@ -921,11 +1025,7 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
       visit_keys<Staged>(row, n, vote);
     }
     __syncthreads();
-    find_cut(sm, sm.hist[kBins - 1 - t], sm.need);
-    // Tails share two high bits, interior buckets share twelve. The
-    // next digit fixes ten more bits of the ordered FP32 threshold.
-    lo = (lo & (~1023u << shift)) | (sm.bucket << shift);
-    hi = lo | ((1u << shift) - 1);
+    refine();
     __syncthreads();
   }
 

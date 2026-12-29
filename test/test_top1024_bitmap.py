@@ -3,7 +3,6 @@
 import unittest
 
 import torch
-
 from lightop.verify.csa_top1024 import csa_top1024
 
 
@@ -18,11 +17,103 @@ class TestTop1024Bitmap(unittest.TestCase):
             with self.subTest(width=width):
                 self.check_width(device, width)
         self.check_request_offsets(device)
+        self.check_sampled_bound(device)
         self.check_rounding_at_cutoff(device, 131136, 1024)
         # 1M input + 4096 generated tokens + a six-token verification chain.
         # Only the final query can see the challenger on the last partial page.
         columns = ((1 << 20) + 4096 + 6) // 2
         self.check_rounding_at_cutoff(device, columns, columns - 1)
+
+    def check_sampled_bound(self, device):
+        rows, width = 24, 131072
+        pages = width // 32
+        fp8 = torch.float8_e4m3fn
+        table = torch.arange(pages, dtype=torch.int32, device=device).view(1, -1)
+        counts = torch.full((rows,), width, dtype=torch.int32, device=device)
+        out = torch.empty(rows, 1024, dtype=torch.int32, device=device)
+        flat = torch.empty(pages, 4224, dtype=torch.uint8, device=device)
+        cache = flat.view(pages, 32, 1, 132)
+        # A unit dot exposes the scale exactly. For single-row cases the
+        # other queries read a signed normal key via relu(x) - relu(-x).
+        keys = torch.zeros(width, 128)
+        keys[:, 0] = 1
+        keys[:, 1].normal_(generator=torch.Generator().manual_seed(311))
+        keys = keys.to(fp8)
+        flat[:, :4096].copy_(keys.view(torch.uint8).view(pages, 4096))
+        normal = keys[:, 1].float()
+        query = torch.zeros(rows, 64, 128, device=device)
+        query[:, 0, 0] = 1
+        mixed = query.clone()
+        mixed[1:, 0, 0] = 0
+        mixed[1:, 0, 1] = 1
+        mixed[1:, 1, 1] = -1
+        query, mixed = query.to(fp8), mixed.to(fp8)
+        weights = torch.ones(rows, 64, device=device)
+        weights[:, 1] = -1
+
+        def reference(scores):
+            order = torch.argsort(scores, descending=True, stable=True)[:1024]
+            return order.sort().values.int()
+
+        def check(name, scales, single=False, n=width):
+            with self.subTest(case=name):
+                counts.fill_(n)
+                flat[:, 4096:].view(torch.float32).copy_(scales.view(pages, 32))
+                expected = reference(scales[:n]).repeat(rows, 1)
+                if single:
+                    expected[1:] = reference(scales[:n] * normal[:n])
+                out.fill_(-1)
+                actual = csa_top1024(
+                    mixed if single else query, cache, weights, counts, table, width, out=out
+                )
+                self.assertIs(actual, out)
+                self.assertTrue(torch.equal(out.cpu(), expected))
+
+        # Only 64 of the 4096 probes hit, regardless of the unsampled keys.
+        underflow = torch.ones(width)
+        underflow.view(-1, 128)[:16, :4] = 1.03125
+        alias = underflow.clone()
+        alias.view(-1, 128)[:, 4:] = 1.0625
+        check("alias", alias)
+        check("single_alias", alias, single=True)
+        check("alias_shift4", alias.roll(4))
+        check("underflow", underflow)
+        check("single_underflow", underflow, single=True)
+        quarter = underflow.clone()
+        quarter.view(-1, 128)[:, 4:36] = 1.0625
+        check("quarter", quarter)
+        ids = torch.arange(width).view(-1, 128)[:, 4:].flatten()
+        for count in (1024, 5120, 5121, 8192):
+            scales = underflow.clone()
+            scales[ids[:count - 64]] = 1.0625
+            check(f"count{count}", scales)
+        # Underflow without enough ties at the bucket floor needs a full vote.
+        gap = underflow.clone()
+        gap[ids[-2048:]] = 1.015625
+        check("underflow_gap", gap)
+        # A partial last wave supplies the final winner. Poison the padding.
+        tail = torch.ones(width)
+        tail.view(-1, 128)[:24, :4] = 1.03125
+        tail.view(-1, 128)[:8, 4:124] = 1.0625
+        tail[-2:] = 1.09375
+        check("partial_wave", tail, n=width - 1)
+        # Each lane reads four columns. Hit the same vector element across
+        # both halves of the last wave, leaving lane zero out of the ballot.
+        for lane in (2, 31, 32, 62):
+            tail[width - 64 * 4 + 4 * lane] = 1.09375
+        tail[-5:] = 1.125
+        check("partial_wave_multi", tail, n=width - 5)
+
+        # The 64 probes at -1.0625 set a negative sampled floor. Both signs
+        # of zero must outrank the negative candidates in the compact list.
+        negative = underflow - 2.09375
+        negative[ids[:960]] = -1.03125
+        negative[-2:] = torch.tensor([-0.0, 0.0])
+        check("negative_bound", negative)
+        # An exact zero cutoff skips sampling. Break ties by column alone.
+        negative[-2048::2] = -0.0
+        negative[-2047::2] = 0.0
+        check("signed_zero_cutoff", negative)
 
     def check_rounding_at_cutoff(self, device, columns, challenger):
         # The last two candidates contribute [1, 0, 0, 0] and [1, e, 0, e].
@@ -162,9 +253,10 @@ def benchmark():
         counts = torch.tensor(lens, dtype=torch.int32, device=device)
         args = (q, cache, w, counts, table, width)
         expected = csa_top1024(*args)
+        dest = torch.empty(rows, 1024, device=device, dtype=torch.int32)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            out = csa_top1024(*args)
+            out = csa_top1024(*args, out=dest)
         for _ in range(10):
             graph.replay()
         if expected is None or not torch.equal(expected, out):
@@ -175,7 +267,7 @@ def benchmark():
             graph.replay()
             event.record()
         events[-1].synchronize()
-        times = [a.elapsed_time(b) * 1000 for a, b in zip(events, events[1:])]
+        times = [events[i].elapsed_time(b) * 1000 for i, b in enumerate(events[1:])]
         mean = statistics.mean(times)
         # Logical KV traffic counts each key once per pair, including its scale.
         kv = 132 * sum(max(lens[i:i + 2]) for i in range(0, rows, 2))

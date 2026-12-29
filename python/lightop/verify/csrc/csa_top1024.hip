@@ -590,10 +590,19 @@ __device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
   return sm.size != 0;
 }
 
+// With a strictly positive floor, flipping the sign bit puts every
+// negative value and both zeros below the floor. All survivors retain
+// their exact ordered key. Votes without such a floor need the full key.
+__device__ __forceinline__ unsigned candidate_key(float x,
+                                                  bool positive_floor) {
+  return positive_floor ? __float_as_uint(x) ^ 0x80000000u : key(x);
+}
+
 // Each aligned vector belongs to a tile that the scorer wrote in full.
 // Padding is excluded from all votes and candidate stores.
-template <bool Staged, class Visit>
-__device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit) {
+template <bool Staged, bool PositiveFloor = false, class Visit>
+__device__ __forceinline__ void visit_keys(const float *row, int n,
+                                           Visit visit) {
   // Issue independent vector reads before the divergent LDS updates.
   // Only the last group needs per-column bounds checks.
   constexpr int batch = 4;
@@ -608,7 +617,8 @@ __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit)
     for (int k = 0; k < batch; ++k) {
 #pragma unroll
       for (int i = 0; i < 4; ++i)
-        visit(key(v[k][i]), unsigned(j + k * step + i));
+        visit(candidate_key(v[k][i], PositiveFloor),
+              unsigned(j + k * step + i));
     }
   }
   if constexpr (Staged) {
@@ -621,13 +631,13 @@ __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit)
         const F4 next = *reinterpret_cast<const F4 *>(row + j + step);
 #pragma unroll
         for (int i = 0; i < 4; ++i)
-          visit(key(v[i]), unsigned(j + i));
+          visit(candidate_key(v[i], PositiveFloor), unsigned(j + i));
         v = next;
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i)
         if (j + i < n)
-          visit(key(v[i]), unsigned(j + i));
+          visit(candidate_key(v[i], PositiveFloor), unsigned(j + i));
     }
   } else {
 #pragma unroll 1
@@ -636,16 +646,15 @@ __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit)
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         if (j + i < n)
-          visit(key(v[i]), unsigned(j + i));
+          visit(candidate_key(v[i], PositiveFloor), unsigned(j + i));
       }
     }
   }
 }
 
 // Probe four adjacent keys per stratum on overflow (n > capacity > 4*kBins).
-// Aim between K and capacity to tolerate estimation error. Only an exact
-// full-row count can authorize the bound. A miss keeps the original cut,
-// population and quota intact for the full radix vote.
+// Aim between K and capacity to tolerate estimation error. A partial count can
+// reject a list on overflow. Only a full count can authorize its use.
 template <class Storage>
 __device__ __forceinline__ unsigned sample_bound(
     Storage &sm, const float *row, unsigned n, unsigned lo, unsigned hi,
@@ -699,6 +708,89 @@ __device__ __forceinline__ unsigned sample_bound(
   return lo;
 }
 
+// One reservation per wave for 16K columns. Pipeline the next vector loads
+// while all lanes, including those with no hits, scan the current chunk.
+template <unsigned Words, unsigned Capacity>
+__device__ __forceinline__ unsigned
+collect_sampled(Scratch<Words, Capacity> &sm, const float *row, int n,
+                unsigned bound) {
+  constexpr int batch = 4;
+  constexpr int step = 4 * kBins;
+  constexpr int chunk = batch * step;
+  const unsigned t = threadIdx.x;
+  if (t == 0)
+    sm.size = 0;
+  __syncthreads();
+
+  const int full = n / chunk * chunk;
+  F4 next[batch];
+#pragma unroll
+  for (int k = 0; k < batch; ++k)
+    if (full)
+      next[k] = *reinterpret_cast<const F4 *>(row + 4 * t + k * step);
+  for (int base = 0; base < full; base += chunk) {
+    const int j = base + 4 * t;
+    F4 values[batch];
+#pragma unroll
+    for (int k = 0; k < batch; ++k) {
+      values[k] = next[k];
+      if (base + chunk < full)
+        next[k] = *reinterpret_cast<const F4 *>(row + j + chunk + k * step);
+    }
+    unsigned keys[batch][4];
+    unsigned hits = 0;
+#pragma unroll
+    for (int k = 0; k < batch; ++k) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const unsigned v = candidate_key(values[k][i], bound > 0x80000000u);
+        keys[k][i] = v;
+        hits += v >= bound;
+      }
+    }
+    const unsigned end = scan_wave(hits);
+    unsigned start = 0;
+    if (t % kWave == kWave - 1 && end)
+      start = atomicAdd(&sm.size, end);
+    start = __builtin_amdgcn_readlane(start, kWave - 1);
+    // Publish all reservations, then finish reading the same total before
+    // any wave can reserve again. Never write an overflowing chunk.
+    __syncthreads();
+    const unsigned size = __builtin_amdgcn_readfirstlane(sm.size);
+    __syncthreads();
+    if (size > Capacity)
+      return size;
+    unsigned pos = start + end - hits;
+#pragma unroll
+    for (int k = 0; k < batch; ++k) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        if (keys[k][i] >= bound)
+          sm.candidates[pos++] = {keys[k][i], unsigned(j + k * step + i)};
+    }
+  }
+  // The partial chunk can end within a wave. Rank just its live hits.
+  if (full < n) {
+    visit_keys<true>(row + full, n - full, [&](unsigned v, unsigned col) {
+      if (v >= bound) {
+        const auto mask = __ballot(1);
+        unsigned rank = __builtin_amdgcn_mbcnt_lo(unsigned(mask), 0);
+        rank = __builtin_amdgcn_mbcnt_hi(unsigned(mask >> 32), rank);
+        unsigned start = 0;
+        if (!rank)
+          start = atomicAdd(&sm.size, unsigned(__popcll(mask)));
+        const unsigned pos = __builtin_amdgcn_readfirstlane(start) + rank;
+        if (pos < Capacity)
+          sm.candidates[pos] = {v, full + col};
+      }
+    });
+  }
+  __syncthreads();
+  const unsigned size = sm.size;
+  __syncthreads();
+  return size;
+}
+
 // Unpack each tile before summing. A whole row can overflow either half.
 template <bool Staged>
 __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
@@ -747,16 +839,35 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
     // This branch is block-uniform. Finish reading cut before reusing sm.bucket.
     __syncthreads();
     bool ties = false;
-    const unsigned bound =
-        sample_bound(sm, row, n, lo, hi, shift, capacity, ties);
+    unsigned bound = __builtin_amdgcn_readfirstlane(
+        sample_bound(sm, row, n, lo, hi, shift, capacity, ties));
+    if (!ties && bound > lo) {
+      const unsigned size = collect_sampled(sm, row, n, bound);
+      if (size > capacity) {
+        // Even this partial count proves every key below bound loses.
+        // Discard the list and vote exactly over the remaining interval.
+        lo = bound;
+      } else if (size >= kK) {
+        kept = size;
+      } else {
+        // A sparse sample hit can sit above a plateau at the bucket floor.
+        // Verify it exactly, retaining the original vote if it misses.
+        bound = lo;
+        ties = true;
+      }
+    }
     if (ties) {
       // A large sampled plateau may straddle K. Verify both sides before
       // letting the windowed bitmap apply the low-index tie break.
       unsigned greater = 0, equal = 0;
-      visit_keys<Staged>(row, n, [&](unsigned v, unsigned) {
+      auto count_keys = [&](unsigned v, unsigned) {
         greater += v > bound;
         equal += v == bound;
-      });
+      };
+      if (bound > 0x80000000u)
+        visit_keys<Staged, true>(row, n, count_keys);
+      else
+        visit_keys<Staged>(row, n, count_keys);
       const unsigned above = prefix(sm, greater) + greater;
       __syncthreads();
       const unsigned same = prefix(sm, equal) + equal;
@@ -773,24 +884,6 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
         }
       }
       __syncthreads();
-    } else if (bound > lo) {
-      if (t == 0)
-        sm.size = 0;
-      __syncthreads();
-      visit_keys<Staged>(row, n, [&](unsigned v, unsigned col) {
-        if (v >= bound) {
-          const unsigned pos = atomicAdd(&sm.size, 1u);
-          if (pos < capacity)
-            sm.candidates[pos] = {v, col};
-        }
-      });
-      __syncthreads();
-      // At least K keys above the inclusive bound prove every omitted
-      // key loses. If the estimate missed, run the original full vote.
-      const unsigned size = sm.size;
-      if (size >= kK && size <= capacity)
-        kept = size;
-      __syncthreads();
     }
   }
   for (;; shift -= 10) {
@@ -800,12 +893,16 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
       if (t == 0)
         sm.size = 0;
       __syncthreads();
-      visit_keys<Staged>(row, n, [&](unsigned v, unsigned col) {
+      auto save = [&](unsigned v, unsigned col) {
         if (v >= lo) {
           const unsigned pos = atomicAdd(&sm.size, 1u);
           sm.candidates[pos] = {v, col};
         }
-      });
+      };
+      if (Staged && lo > 0x80000000u)
+        visit_keys<Staged, true>(row, n, save);
+      else
+        visit_keys<Staged>(row, n, save);
       __syncthreads();
     }
     // If the whole bucket wins, its lower bound already selects exactly K.

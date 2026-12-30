@@ -396,7 +396,9 @@ DEV void main_block(const Params& p, const Token& t) {
     }
   }
 }
-template <int D, int I, int W>
+// Each index key needs one wave, with one additional wave reserved
+// for padding. Sharing a block keeps otherwise idle waves useful.
+template <int D, int I, int W, int IndexWaves>
 __global__ __launch_bounds__(W * 64) void chain(Params p) {
   p.chain = CSA_CHAIN_LEN;
   p.page = CSA_PAGE_SIZE;
@@ -408,25 +410,41 @@ __global__ __launch_bounds__(W * 64) void chain(Params p) {
     return;
   }
 
-  if (task < 2 * n) {
-    if (threadIdx.x < 64) {
-      index_block<I>(p, Token(p, task - n));
-    }
-    // Wave 1 in the first index block owns the reserved zero row.
-    else if (task == n && threadIdx.x < 128)
+  static_assert(IndexWaves < W);
+  const int groups = (n + IndexWaves - 1) / IndexWaves;
+  const int wave = threadIdx.x / 64;
+  if (task < n + groups) {
+    const int token =
+        __builtin_amdgcn_readfirstlane((task - n) * IndexWaves + wave);
+    if (wave < IndexWaves && token < n)
+      index_block<I>(p, Token(p, token));
+    else if (task == n && wave == IndexWaves)
       padding<I>(p);
     return;
   }
-  int row = (task - 2 * n) * W + threadIdx.x / 64;
+  int row = (task - n - groups) * W + wave;
   if (row < p.rows) query<I>(p, row);
 }
+
+template <int IndexWaves>
+static int launch_chain(const Params* h, hipStream_t stream) {
+  constexpr int W = CSA_DIM / 64;
+  const int groups = (h->count + IndexWaves - 1) / IndexWaves;
+  const int blocks = h->count + groups + (h->rows + W - 1) / W;
+  hipLaunchKernelGGL((chain<CSA_DIM, CSA_INDEX_DIM, W, IndexWaves>),
+                     dim3(blocks), dim3(W * 64), 0, stream, *h);
+  return int(hipGetLastError());
+}
+
 extern "C" int launch_csa_chain(const Params* h, hipStream_t stream) {
   if (h->chain != CSA_CHAIN_LEN) return -2;
   if (h->page != CSA_PAGE_SIZE) return -3;
   if (h->flags != CSA_STATIC_FLAGS) return -4;
-  constexpr int W = CSA_DIM / 64;
-  int blocks = 2 * h->count + (h->rows + W - 1) / W;
-  hipLaunchKernelGGL((chain<CSA_DIM, CSA_INDEX_DIM, W>), dim3(blocks),
-                     dim3(W * 64), 0, stream, *h);
-  return int(hipGetLastError());
+  // Keep the original grid when main blocks still fit in one round
+  // on a 64-CU device. Packing index waves there can delay the first
+  // score tiles. Never pack the single-token ring update.
+  if constexpr (CSA_CHAIN_LEN > 1 && CSA_DIM / 64 > 4) {
+    if (h->count > 64) return launch_chain<4>(h, stream);
+  }
+  return launch_chain<1>(h, stream);
 }

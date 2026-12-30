@@ -124,12 +124,12 @@ class TestVerifyLongCandidates(unittest.TestCase):
         device = self.device
         # A single nonzero head makes the FP32 score exactly +/- the scale.
         # Include a partial vector, partial final tile and multiple bitmap windows.
-        width = 131108
+        width = 163876
         pages = (width + 31) // 32
         q = torch.ones(2, 64, 128, device=device).to(torch.float8_e4m3fn)
         w = torch.zeros(2, 64, device=device)
         w[0, 0], w[1, 0] = 1 / 128, -1 / 128
-        lens = (width - 1, width - 3)
+        lens = (131107, 131105)
         counts = torch.tensor(lens, device=device, dtype=torch.int32)
         table = torch.arange(pages, dtype=torch.int32, device=device)[None]
         flat = torch.empty(pages, 4224, device=device, dtype=torch.uint8)
@@ -162,6 +162,20 @@ class TestVerifyLongCandidates(unittest.TestCase):
             scores[order[-37:]] = 0.25
             scores[max(lens):] = 16
             check(scores)
+        # Sample the large equal group in the first wave. A winner
+        # one ULP higher must displace a tie. Then force a pivot miss
+        # with more than K higher keys in the very same coarse bucket.
+        for sign in (1, -1):
+            scores.fill_(sign)
+            scores[order[:8192]] = 2 * sign
+            scores[:64] = 2 * sign
+            check(scores)
+            better = torch.nextafter(torch.tensor(2.0 * sign), torch.tensor(3.0 * sign))
+            scores[lens[1] - 1] = better
+            check(scores)
+            scores[65536:66560] = better
+            check(scores)
+
         # A clipped bucket must narrow before compaction. Both signs, both
         # tails and signed zeros use the same stable tie policy.
         for factor in (2.0**-24, 2.0**-12, 1.0, 2.0**12, 2.0**24):
@@ -183,7 +197,8 @@ class TestVerifyLongCandidates(unittest.TestCase):
         # Keep the allocation fixed while the two live prefixes straddle a
         # wave, a group of four reads, and the next 65536-column window.
         # Poison the suffix so masking errors would displace a real winner.
-        for boundary in (16384, 65536, 65536 + 64, 65536 + 4096, 131072):
+        # 32768 scores per register mask scan, 163840 per single bitmap.
+        for boundary in (16384, 32768, 65536, 65600, 69632, 131072, 163840):
             lens = (boundary - 1, boundary + 1)
             counts.copy_(torch.tensor(lens, dtype=torch.int32))
             scores.fill_(1)
@@ -192,3 +207,26 @@ class TestVerifyLongCandidates(unittest.TestCase):
             check(scores)
             scores[: boundary + 1].uniform_(0.5, 2.0, generator=rng)
             check(scores)
+
+        # Force all 32 bits of a lane mask, including its high bit. Include
+        # the last word on each side of the single-bitmap limit, then split
+        # an equal-score group across that boundary. Reverse the scores to
+        # exercise both directions of the raw-bit comparison.
+        lens = (163840, 163841)
+        counts.copy_(torch.tensor(lens, dtype=torch.int32))
+        stripe = torch.arange(8)[:, None] * 4096 + torch.arange(128)
+        for sign in (1, -1):
+            scores.fill_(sign)
+            scores[stripe] = 2 * sign
+            scores[163839:163841] = 3 * sign
+            check(scores)
+            scores[stripe[-1, -2:]] = sign
+            check(scores)
+
+        # A small signed-zero bucket fits in LDS. Both signs must be kept
+        # ahead of the negative background, with ties in ascending order.
+        scores.fill_(-1)
+        scores[stripe] = -0.0
+        scores[stripe[:, ::2]] = 0.0
+        scores[163839:163841] = 1
+        check(scores)

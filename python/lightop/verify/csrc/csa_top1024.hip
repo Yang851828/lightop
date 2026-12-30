@@ -330,10 +330,14 @@ template <unsigned Words, unsigned Capacity = kCap> struct Scratch {
   static __device__ __forceinline__ unsigned bin(float x) {
     return csa_pair::Short::bucket(x);
   }
-  unsigned greater[kWords];
-  unsigned equal[kWords];
+  // A fully resolved cutoff needs only one mask. It can span both
+  // window masks and the finished radix histogram without growing LDS.
+  static constexpr unsigned kStorage = 2 * kWords + kBins;
+  unsigned storage[kStorage];
+  __device__ __forceinline__ unsigned *greater() { return storage; }
+  __device__ __forceinline__ unsigned *equal() { return storage + kWords; }
+  __device__ __forceinline__ unsigned *hist() { return storage + 2 * kWords; }
   Pair candidates[Capacity];
-  unsigned hist[kBins];
   unsigned wave[kBins / kWave];
   unsigned bucket;
   unsigned population;
@@ -409,8 +413,8 @@ __device__ __forceinline__ void store_masks(Scratch<Words, Capacity> &sm,
   const unsigned lane = i % kWave;
   if (lane < 2) {
     const unsigned word = (i / kWave) * 2 + lane;
-    sm.greater[word] = higher >> (lane * 32);
-    sm.equal[word] = tied >> (lane * 32);
+    sm.greater()[word] = higher >> (lane * 32);
+    sm.equal()[word] = tied >> (lane * 32);
   }
 }
 
@@ -428,17 +432,17 @@ __device__ __forceinline__ CutKey refine_key(Scratch<Words> &sm, const float *ro
   unsigned threshold = 0;
   unsigned mask = 0;
   for (int shift = full ? 20 : 10; shift >= 0; shift -= 10) {
-    sm.hist[t] = 0;
+    sm.hist()[t] = 0;
     __syncthreads();
     for (int i = t; i < limit; i += kBins) {
       if (Wide && sm.bin(row[i]) != cut)
         continue;
       const unsigned v = Wide ? key(row[i]) : sm.candidates[i].ordered;
       if ((v & mask) == threshold)
-        add_votes(sm.hist, (v >> shift) & 1023u);
+        add_votes(sm.hist(), (v >> shift) & 1023u);
     }
     __syncthreads();
-    find_cut(sm, sm.hist[kBins - 1 - t], sm.need);
+    find_cut(sm, sm.hist()[kBins - 1 - t], sm.need);
     threshold |= sm.bucket << shift;
     mask |= 1023u << shift;
     __syncthreads();
@@ -468,9 +472,9 @@ __device__ __forceinline__ void refine(Scratch<Words> &sm, const float *row,
       const Pair p = sm.candidates[i];
       const unsigned low = p.ordered & mask;
       if (low > threshold)
-        mark(sm.greater, p.index);
+        mark(sm.greater(), p.index);
       else if (low == threshold)
-        mark(sm.equal, p.index);
+        mark(sm.equal(), p.index);
     }
   }
 }
@@ -486,9 +490,9 @@ __device__ __forceinline__ void publish(Scratch<Words, Capacity> &sm, int32_t *o
   unsigned votes = 0;
 #pragma unroll
   for (int i = 0; i < Words; ++i) {
-    same[i] = sm.equal[Words * t + i];
+    same[i] = sm.equal()[Words * t + i];
     votes += __popc(same[i]);
-    keep[i] = sm.greater[Words * t + i];
+    keep[i] = sm.greater()[Words * t + i];
   }
   unsigned offset, dst;
   {
@@ -545,11 +549,11 @@ refine_candidates(Scratch<Words> &sm, const float *row, int n, unsigned cut,
       bits |= collect(sm, j + 2, s.z, cut) << 2;
       bits |= collect(sm, j + 3, s.w, cut) << 3;
       if (bits)
-        atomicOr(sm.greater + (j >> 5), bits << (j & 31));
+        atomicOr(sm.greater() + (j >> 5), bits << (j & 31));
     } else {
       for (int k = j; k < n; k++)
         if (collect(sm, k, row[k], cut))
-          mark(sm.greater, k);
+          mark(sm.greater(), k);
     }
   }
   __syncthreads();
@@ -603,13 +607,13 @@ __device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
     tied += __popcll(chosen);
   }
   if (lane == 0) {
-    sm.hist[t / kWave] = larger;
-    sm.hist[kBins / kWave + t / kWave] = tied;
+    sm.hist()[t / kWave] = larger;
+    sm.hist()[kBins / kWave + t / kWave] = tied;
   }
   __syncthreads();
   if (t < kBins / kWave) {
-    unsigned hi = sm.hist[t];
-    unsigned eq = sm.hist[kBins / kWave + t];
+    unsigned hi = sm.hist()[t];
+    unsigned eq = sm.hist()[kBins / kWave + t];
 #pragma unroll
     for (int delta = 8; delta; delta >>= 1) {
       hi += __shfl_xor(hi, delta, kWave);
@@ -657,13 +661,119 @@ __device__ __forceinline__ void visit_scores(const float *row, int n, Visit visi
   }
 }
 
+// One 32-bit mask per lane amortizes the reservation across eight vector
+// loads. For a positive floor, a signed comparison rejects both zeros and
+// all negatives. Otherwise unsigned bits order the negative range in
+// reverse, with both signed zeros included. This matches key() even for
+// nonfinite inputs. Recover full keys only for retained columns.
+constexpr unsigned kMaskColumns = 32 * kBins;
+template <bool Positive, class Storage>
+__device__ __forceinline__ void compact_and_vote(Storage &sm, const float *row,
+                                                 int n, unsigned lo, unsigned hi,
+                                                 unsigned kept, int shift) {
+  auto take = [&](float x) {
+    if constexpr (Positive)
+      return __float_as_int(x) >= int(lo ^ 0x80000000u);
+    return __float_as_uint(x) <= (lo == 0x80000000u ? 0x80000000u : ~lo);
+  };
+  constexpr int batch = 8;
+  constexpr int step = 4 * kBins;
+  static_assert(batch * step == kMaskColumns);
+  const int full = n / (batch * step) * (batch * step);
+  const unsigned t = threadIdx.x;
+  for (int j = 4 * t; j < full; j += batch * step) {
+    F4 v[batch];
+#pragma unroll
+    for (int k = 0; k < batch; ++k)
+      v[k] = *reinterpret_cast<const F4 *>(row + j + k * step);
+    // Independent bytes shorten the predicate accumulation chain.
+    unsigned mask = 0;
+#pragma unroll
+    for (int h = 0; h < 32; h += 8) {
+      unsigned bits = 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        if (take(v[(h + i) / 4][i % 4]))
+          bits |= 1u << i;
+      mask |= bits << h;
+    }
+    if (mask) {
+      unsigned pos = atomicAdd(&sm.size, __popc(mask));
+      while (mask) {
+        const unsigned bit = __ffs(mask) - 1;
+        sm.candidates[pos++].index = j + (bit / 4) * step + bit % 4;
+        mask &= mask - 1;
+      }
+    }
+  }
+#pragma unroll 1
+  for (int j = full + 4 * t; j < n; j += step) {
+    const F4 v = *reinterpret_cast<const F4 *>(row + j);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      if (j + i < n && take(v[i]))
+        sm.candidates[atomicAdd(&sm.size, 1u)].index = j + i;
+  }
+  __syncthreads();
+  for (unsigned i = t; i < kept; i += kBins) {
+    Pair &p = sm.candidates[i];
+    p.ordered = Positive ? (__float_as_uint(row[p.index]) ^ 0x80000000u)
+                         : key(row[p.index]);
+    // Every retained key is already >= lo. Count the next radix digit
+    // here while the value is still in a register.
+    if (shift >= 0 && p.ordered <= hi)
+      add_votes(sm.hist(), (p.ordered >> shift) & 1023u);
+  }
+}
+
+// When the whole cutoff bucket wins there are exactly K set bits. Scan
+// the complete row once, including a partial final word. The barrier in
+// prefix separates mask reads from reusing the histogram for staged output.
+template <bool Staged, class Storage>
+__device__ __forceinline__ void publish_exact(Storage &sm, int32_t *out,
+                                              unsigned kept, unsigned lo) {
+  constexpr unsigned words = Storage::kStorage / kBins;
+  const unsigned t = threadIdx.x;
+#pragma unroll
+  for (unsigned i = 0; i < words; ++i)
+    sm.storage[t + i * kBins] = 0;
+  __syncthreads();
+  for (unsigned i = t; i < kept; i += kBins) {
+    const Pair p = sm.candidates[i];
+    if (p.ordered >= lo)
+      mark(sm.storage, p.index);
+  }
+  __syncthreads();
+  unsigned count = 0, bits[words];
+#pragma unroll
+  for (unsigned i = 0; i < words; ++i) {
+    bits[i] = sm.storage[t * words + i];
+    count += __popc(bits[i]);
+  }
+  unsigned dst = prefix(sm, count);
+  auto *dest = Staged ? reinterpret_cast<int32_t *>(sm.hist()) : out;
+#pragma unroll
+  for (unsigned i = 0; i < words; ++i) {
+    unsigned mask = bits[i];
+    while (mask) {
+      dest[dst++] = (t * words + i) * 32 + __ffs(mask) - 1;
+      mask &= mask - 1;
+    }
+  }
+  if constexpr (Staged) {
+    __syncthreads();
+    out[t] = dest[t];
+  }
+}
+
 // Unpack bounded batches before summing. A whole row can overflow either half.
 template <bool Staged>
 __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   constexpr unsigned words = 2;
   constexpr unsigned capacity = 5 * kBins;
   using Storage = Scratch<words, capacity>;
-  static_assert(sizeof(Storage) <= 64 * 1024);
+  static_assert(sizeof(Storage) + 3 * sizeof(unsigned) <= 64 * 1024);
+  __shared__ unsigned pivot, above, equal;
   __shared__ Storage sm;
   const unsigned t = threadIdx.x;
   const int r = blockIdx.x;
@@ -701,12 +811,12 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   for (; g < limit; g += 2)
     rest += hist[g * width];
   count += (rest >> shift) & 0xffffu;
-  sm.hist[t] = count;
+  sm.hist()[t] = count;
   __syncthreads();
   unsigned total = 0;
   if (t >= Hist::first && t <= Hist::last) {
     const unsigned b = t - Hist::first;
-    total = sm.hist[b] + sm.hist[b + width];
+    total = sm.hist()[b] + sm.hist()[b + width];
   }
   find_cut(sm, total, kK);
   const unsigned cut = sm.bucket;
@@ -723,28 +833,24 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   unsigned kept = 0;
   for (int shift = Hist::tail(cut) ? 20 : 10;; shift -= 10) {
     const unsigned eligible = (kK - sm.need) + sm.population;
+    bool counted = false;
     if (!kept && eligible <= capacity) {
       kept = eligible;
+      sm.hist()[t] = 0;
       if (t == 0)
         sm.size = 0;
       __syncthreads();
-      auto keep = [&](unsigned v, unsigned col) {
-        sm.candidates[atomicAdd(&sm.size, 1u)] = {v, col};
-      };
-      if (lo > 0x80000000u) {
-        // For a strictly positive floor, signed comparison of the raw bits
-        // rejects every negative value and both zeros. Only winners need
-        // the ordered key. This also preserves the bit ordering of NaNs.
-        const int floor = int(lo ^ 0x80000000u);
-        visit_scores(row, n, [&](float x, unsigned col) {
-          if (__float_as_int(x) >= floor)
-            keep(__float_as_uint(x) ^ 0x80000000u, col);
-        });
+      if (n >= kMaskColumns) {
+        if (lo > 0x80000000u)
+          compact_and_vote<true>(sm, row, n, lo, hi, kept, shift);
+        else
+          compact_and_vote<false>(sm, row, n, lo, hi, kept, shift);
+        counted = true;
       } else {
         visit_scores(row, n, [&](float x, unsigned col) {
           const unsigned v = key(x);
           if (v >= lo)
-            keep(v, col);
+            sm.candidates[atomicAdd(&sm.size, 1u)] = {v, col};
         });
       }
       __syncthreads();
@@ -752,20 +858,56 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
     // If the whole bucket wins, its lower bound already selects exactly K.
     if (shift < 0 || lo == hi || sm.need == sm.population)
       break;
-    sm.hist[t] = 0;
-    __syncthreads();
-    auto vote = [&](unsigned v) {
-      if (lo <= v && v <= hi)
-        add_votes(sm.hist, (v >> shift) & 1023u);
-    };
-    if (kept) {
-      for (unsigned j = t; j < kept; j += kBins)
-        vote(sm.candidates[j].ordered);
-    } else {
-      visit_scores(row, n, [&](float x, unsigned) { vote(key(x)); });
+    if (!counted) {
+      // Try a representative of an oversized bucket. Only a complete
+      // rank check may resolve it. If it misses, the same pass still
+      // computes the next radix histogram.
+      const unsigned need = sm.need;
+      if (!kept && t < kWave) {
+        const unsigned v = key(row[t]);
+        const unsigned long long hits = __ballot(lo <= v && v <= hi);
+        const unsigned candidate = __shfl(v, hits ? __ffsll(hits) - 1 : 0);
+        if (t == 0) {
+          pivot = candidate;
+          above = equal = 0;
+        }
+      }
+      sm.hist()[t] = 0;
+      __syncthreads();
+      if (kept) {
+        for (unsigned j = t; j < kept; j += kBins) {
+          const unsigned v = sm.candidates[j].ordered;
+          if (lo <= v && v <= hi)
+            add_votes(sm.hist(), (v >> shift) & 1023u);
+        }
+      } else {
+        const unsigned sample = pivot;
+        unsigned higher = 0, tied = 0;
+        visit_scores(row, n, [&](float x, unsigned) {
+          const unsigned v = key(x);
+          if (lo <= v && v <= hi) {
+            higher += v > sample;
+            tied += v == sample;
+            add_votes(sm.hist(), (v >> shift) & 1023u);
+          }
+        });
+        if (higher)
+          atomicAdd(&above, higher);
+        if (tied)
+          atomicAdd(&equal, tied);
+      }
+      __syncthreads();
+      if (!kept && above < need && need <= above + equal) {
+        // The window publisher will take the lowest remaining indices
+        // equal to this key. Columns in earlier buckets already won.
+        lo = pivot;
+        if (t == 0)
+          sm.need = need - above;
+        __syncthreads();
+        break;
+      }
     }
-    __syncthreads();
-    find_cut(sm, sm.hist[kBins - 1 - t], sm.need);
+    find_cut(sm, sm.hist()[kBins - 1 - t], sm.need);
     // Tails share two high bits, interior buckets share twelve. The
     // next digit fixes ten more bits of the ordered FP32 threshold.
     lo = (lo & (~1023u << shift)) | (sm.bucket << shift);
@@ -773,25 +915,30 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
     __syncthreads();
   }
 
+  if (kept && sm.need == sm.population && n <= Storage::kStorage * 32) {
+    publish_exact<Staged>(sm, out, kept, lo);
+    return;
+  }
+
   // Rebuild masks in column order. Large tie sets that never fit in
   // LDS keep the full-row bitmap path and the same low-index tie break.
   // find_cut has synchronized the last histogram reads. The window scan
   // uses sm.wave, so reuse the 4 KiB histogram to coalesce uncached writes.
   static_assert(kBins == kK && sizeof(unsigned) == sizeof(int32_t));
-  auto *pending = reinterpret_cast<int32_t *>(sm.hist);
+  auto *pending = reinterpret_cast<int32_t *>(sm.hist());
   constexpr int span = words * 32 * kBins;
   unsigned written = 0;
   for (int base = 0; base < n; base += span) {
     if (kept) {
 #pragma unroll
       for (unsigned j = 0; j < words; ++j)
-        sm.greater[t + j * kBins] = sm.equal[t + j * kBins] = 0;
+        sm.greater()[t + j * kBins] = sm.equal()[t + j * kBins] = 0;
       __syncthreads();
       for (unsigned j = t; j < kept; j += kBins) {
         const Pair p = sm.candidates[j];
         const unsigned offset = p.index - base;
         if (offset < span && p.ordered >= lo)
-          mark(p.ordered == lo ? sm.equal : sm.greater, offset);
+          mark(p.ordered == lo ? sm.equal() : sm.greater(), offset);
       }
     } else {
       // The threshold can have more ties than fit in LDS. Keep consecutive
@@ -816,7 +963,7 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
                     __ballot(i < live && v == lo));
       }
       for (unsigned i = end / 32 + t; i < words * kBins; i += kBins)
-        sm.greater[i] = sm.equal[i] = 0;
+        sm.greater()[i] = sm.equal()[i] = 0;
     }
     __syncthreads();
     publish<true>(sm, (Staged ? pending : out) + written, base);
@@ -884,20 +1031,20 @@ __global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
     }
     for (; g < limit; g += 4)
       total += hist[g * 256];
-    sm.hist[t] = total;
+    sm.hist()[t] = total;
     __syncthreads();
     total = 0;
     if (t >= 384 && t < 640) {
       const int b = t - 384;
-      total =
-          sm.hist[b] + sm.hist[b + 256] + sm.hist[b + 512] + sm.hist[b + 768];
+      total = sm.hist()[b] + sm.hist()[b + 256] + sm.hist()[b + 512] +
+              sm.hist()[b + 768];
       total = (total >> ((r % 2) * 16)) & 65535;
     }
   }
 #pragma unroll
   for (int j = 0; j < Words; j++) {
-    sm.greater[j * kBins + t] = 0;
-    sm.equal[j * kBins + t] = 0;
+    sm.greater()[j * kBins + t] = 0;
+    sm.equal()[j * kBins + t] = 0;
   }
   if (t == 0)
     sm.size = 0;

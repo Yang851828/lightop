@@ -249,3 +249,45 @@ def test_exact_logical_topk_unique_early_exit_and_pad_boundaries() -> None:
     torch.cuda.synchronize()
     ref_pad = _ref_exact_logical_topk(pad_logits[:, 1:2501], pad_ends, k_pad)
     _assert_set_exact(got_pad, ref_pad, pad_ends, 2500)
+
+
+@pytest.mark.parametrize(
+    "rows, width", [(256, 63488), (512, 64512), (3840, 65536)]
+)
+def test_xt_prefill_exact_boundary_and_visible_tail(rows: int, width: int) -> None:
+    """Match the CP8 scorer stride, including ties and misleading samples."""
+    _require_gfx938()
+    k = 1024
+    torch.manual_seed(4618 + width)
+    buf = torch.randn((rows, width + 512), device="cuda")
+    logits = buf[:, :width]
+    # Keep the reference sort small even for the five-request group.
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % 768
+    ends = width - 4 * lengths
+    ends[:12] = torch.tensor(
+        [0, 13, k, k + 1, 57343, 57344, width - 3, width - 2,
+         width - 1, width, width, width],
+        dtype=torch.int32, device="cuda",
+    )
+    logits[6:9, -1] = float("nan")
+    logits[9].fill_(1.001)
+    logits[10, ::3] = float("inf")
+    logits[11].fill_(-0.0)
+    logits[11, ::4] = 0.0
+    # Too many high keys outside the sample force a full-row refinement.
+    g = torch.arange(128, device="cuda")
+    n = width - 4 * 12
+    offsets = (g * (n - 32) // 128) & ~3
+    gaps = offsets[:, None] + torch.arange(64, 112, device="cuda")
+    logits[12, gaps[:-1].flatten()] = 99.0
+    # The threshold crosses a cluster with identical high bits.
+    logits[13] = 2 + logits[13] * 1e-6
+    logits[14, :1025] = 100.0
+    logits[15, :1024] = 100.0
+
+    idx = torch.tensor([*range(16), rows // 2, rows - 1], device="cuda")
+    out = exact_logical_topk(logits, ends, k)
+    _assert_set_exact(
+        out[idx], _ref_exact_logical_topk(logits[idx], ends[idx], k),
+        ends[idx], width,
+    )

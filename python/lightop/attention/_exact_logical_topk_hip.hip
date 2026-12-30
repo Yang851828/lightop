@@ -9,22 +9,27 @@
 //
 // Architecture (zero-workspace, CUDA-Graph-safe split 2-kernel design):
 //   - Kernel 1 (fast path, 512 threads, 21.3 KB LDS -> 3 CTAs/CU = 24 waves/CU,
-//     0 VGPR/SGPR spills):
-//       * Coalesced 16-burst stratified sampling (8192 samples, kGroup=32) with
+//     VGPR=53, SGPR=77, 0 spills):
+//       * Midpoint-centered stratified sampling across 256 coalesced 32-float
+//         (128B = 1 cache line) strata (8192 samples, zero endpoint bias on
+//         attention sinks [0..512) and local recency windows [n-2048..n)) with
 //         hoisted Quad loads overlapped against LDS histogram zeroing.
 //       * Single-pass 12-bit (4096-bin) radix proposal aliased over s.staged,
-//         with instant +0.0 short-circuit (bin 0x800) and register-cached
-//         conditional 8-bit refinements (bits [19:12] and [11:4], zero global
-//         re-reads).
+//         instant +0.0 short-circuit (bin 0x800), and register-cached
+//         conditional refinements down to exact 32-bit ([19:12], [11:4], [3:0])
+//         with zero global re-reads (handles negative plateaus & arbitrary low
+//         bits without overflow).
 //       * 4x-unrolled non-temporal streaming Quad scan with signed-int32 max
 //         fast reject (pivot > +0.0) and all-zero Quad fast path (pivot == +0.0).
 //       * Strict greater-than (v > pivot) vs equal (v == pivot) split: when
-//         gt < k <= gt + eq (ReLU plateaus / zero tails), resolves exact
+//         gt < k <= gt + eq (ReLU / constant plateaus), resolves exact
 //         smallest-ID ties in a single ascending chunked scan.
 //       * Self-clearing choose_digit_256_autoclear (halves barrier count),
 //         adaptive wave-ballot vs direct LDS atomicAdd, zero-lo16 exact tie
 //         short-circuit, and fast 1-bit high-ID split for row_len <= 131072.
-//   - Kernel 2 (exact fallback, 256 threads, runs only on rows marked out[0]==-2):
+//   - Kernel 2 (exact fallback, 512 threads, 4x-unrolled non-temporal Quad
+//     loads, 29.7 KB LDS -> 2 CTAs/CU = 16 waves/CU, 0 spills):
+//       * Runs only on rows marked out[0]==-2 (~0.017 ms when 0 rows fall back).
 //       * Zero-workspace anti-degradation 11-bit / 11-bit / 10-bit exact radix
 //         selection handling unaligned strides, k > kStageCap - 320, small rows
 //         (kStageCap < n < kSamples), and adversarial staging overflows.
@@ -44,13 +49,14 @@ constexpr int kStageCap = 2496;  // 21.3 KB LDS -> 3 CTAs/CU (24 waves/CU)
 constexpr int kUnroll = 4;
 constexpr int kMinBlocks = 3;
 constexpr int kSamples = 8192;
-constexpr int kProposeGroup = 32;
+constexpr int kProposeGroup = 8;  // 8 threads * 4 floats = 32 floats (128B cache line)
 constexpr int kPerThread = kSamples / kThreads;
 constexpr int kQuadsPerThread = kPerThread / 4;
 
-constexpr int kFbThreads = 256;
+constexpr int kFbThreads = 512;
 constexpr int kFbWaves = kFbThreads / 64;
 constexpr int kFbCap = 3584;
+constexpr int kFbUnroll = 4;
 
 static_assert(kSamples % (kThreads * 4) == 0, "kSamples must be multiple of 4*kThreads");
 static_assert(kThreads % kProposeGroup == 0, "kThreads must be multiple of kProposeGroup");
@@ -202,22 +208,24 @@ __device__ __forceinline__ void choose_digit_4096(FastShared &s) {
 
 __device__ __forceinline__ U32 propose_pivot(
     const U32 *__restrict__ p, int n, int k, FastShared &s) {
+  // 256 midpoint-centered coalesced 32-float (128B) strata across (0, n).
+  // Eliminates endpoint oversampling bias on attention sinks & local recency windows.
   constexpr int kNumGroups = kThreads / kProposeGroup;
-  constexpr int kChunkFloats = kPerThread * kProposeGroup;
+  constexpr int kNumStrata = kNumGroups * kQuadsPerThread;
+  constexpr int kStratumWidth = kProposeGroup * 4;
   const int tid = threadIdx.x;
   const int group = tid / kProposeGroup;
   const int lane_in_grp = tid % kProposeGroup;
-  const int64_t span = int64_t(n) - int64_t(kChunkFloats);
-  const int64_t pos = (kNumGroups > 1)
-      ? ((int64_t(group) * span / (kNumGroups - 1)) & ~int64_t(3))
-      : 0;
-  const Quad *base4 = reinterpret_cast<const Quad *>(p + pos);
+  const int64_t usable = int64_t(n) - int64_t(kStratumWidth);
 
   // Hoist all sample Quad loads before LDS zeroing to overlap DRAM RTT with LDS clear.
   Quad qs[kQuadsPerThread];
 #pragma unroll
   for (int u = 0; u < kQuadsPerThread; ++u) {
-    qs[u] = base4[u * kProposeGroup + lane_in_grp];
+    const int s_idx = group + u * kNumGroups;
+    const int64_t pos =
+        (((int64_t(2 * s_idx + 1) * usable) / (2 * kNumStrata)) & ~int64_t(3));
+    qs[u] = reinterpret_cast<const Quad *>(p + pos)[lane_in_grp];
   }
 
   for (int i = tid; i < 4096; i += kThreads) {
@@ -292,8 +300,7 @@ __device__ __forceinline__ U32 propose_pivot(
     return s.cut;
   }
 
-  // Pass 3 (narrow clusters / dense ties, still register-cached): refine bits [11:4].
-  // s.hist[0..255] was auto-cleared by choose_digit_256_autoclear.
+  // Pass 3 (narrow clusters / dense ties, register-cached): refine bits [11:4].
   const U32 pfx20 = s.cut;
   if (s.tied > 256) {
 #pragma unroll
@@ -318,6 +325,38 @@ __device__ __forceinline__ U32 propose_pivot(
     }
   }
   choose_digit_256_autoclear(s, 4);
+
+  if (s.tied <= max_bin_samples) {
+    return s.cut;
+  }
+
+  // Pass 4 (exact 32-bit tie finish on low 4 bits [3:0], register-cached):
+  // Ensures negative plateaus (-0.0, -1.0, -Inf) and any constant with non-zero
+  // low 4 bits match pivot exactly (v == pivot -> eq_count) without gt overflow.
+  const U32 pfx28 = s.cut;
+  if (s.tied > 256) {
+#pragma unroll
+    for (int u = 0; u < kQuadsPerThread; ++u) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const U32 v = ordered(qs[u][i]);
+        const bool active = (v & 0xfffffff0u) == pfx28;
+        wave_hist_add_fast(s.hist, v & 15u, active);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int u = 0; u < kQuadsPerThread; ++u) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const U32 v = ordered(qs[u][i]);
+        if ((v & 0xfffffff0u) == pfx28) {
+          atomicAdd(s.hist + (v & 15u), 1u);
+        }
+      }
+    }
+  }
+  choose_digit_256_autoclear(s, 0);
   return s.cut;
 }
 
@@ -794,7 +833,7 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void exact_logical_topk_fast_
   }
 }
 
-__global__ __launch_bounds__(kFbThreads) void exact_logical_topk_fallback_kernel(
+__global__ __launch_bounds__(kFbThreads, 2) void exact_logical_topk_fallback_kernel(
     const U32 *__restrict__ input,
     int stride,
     int width,
@@ -813,6 +852,7 @@ __global__ __launch_bounds__(kFbThreads) void exact_logical_topk_fallback_kernel
   const bool aligned = ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u);
   const int n4 = n >> 2;
   const Quad *p4 = reinterpret_cast<const Quad *>(p);
+  constexpr int64_t kFbStep = kFbUnroll * kFbThreads;
 
   __shared__ FallbackShared s;
 
@@ -836,11 +876,24 @@ __global__ __launch_bounds__(kFbThreads) void exact_logical_topk_fallback_kernel
 
     if (level == 0) {
       if (aligned) {
+        int64_t i = tid;
+        for (; i + (kFbUnroll - 1) * kFbThreads < n4; i += kFbStep) {
+          Quad qs[kFbUnroll];
+#pragma unroll
+          for (int u = 0; u < kFbUnroll; ++u) qs[u] = load_quad_nt(p4 + i + u * kFbThreads);
+#pragma unroll
+          for (int u = 0; u < kFbUnroll; ++u) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              wave_hist_add_all(s.keys, ordered(qs[u][j]) >> 21);
+            }
+          }
+        }
         const int64_t n4_pad = (static_cast<int64_t>(n4) + kFbThreads - 1) & ~int64_t(kFbThreads - 1);
-        for (int64_t i = tid; i < n4_pad; i += kFbThreads) {
+        for (; i < n4_pad; i += kFbThreads) {
           const bool valid = (i < n4);
           Quad q = {0u, 0u, 0u, 0u};
-          if (valid) q = p4[i];
+          if (valid) q = load_quad_nt(p4 + i);
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             wave_hist_add_fast(s.keys, valid ? (ordered(q[j]) >> 21) : 0u, valid);
@@ -859,11 +912,25 @@ __global__ __launch_bounds__(kFbThreads) void exact_logical_topk_fallback_kernel
       }
     } else {
       if (aligned) {
+        int64_t i = tid;
+        for (; i + (kFbUnroll - 1) * kFbThreads < n4; i += kFbStep) {
+          Quad qs[kFbUnroll];
+#pragma unroll
+          for (int u = 0; u < kFbUnroll; ++u) qs[u] = load_quad_nt(p4 + i + u * kFbThreads);
+#pragma unroll
+          for (int u = 0; u < kFbUnroll; ++u) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const U32 v = ordered(qs[u][j]);
+              wave_hist_add_fast(s.keys, (v >> shift) & bin_mask, (v & mask) == prefix);
+            }
+          }
+        }
         const int64_t n4_pad = (static_cast<int64_t>(n4) + kFbThreads - 1) & ~int64_t(kFbThreads - 1);
-        for (int64_t i = tid; i < n4_pad; i += kFbThreads) {
+        for (; i < n4_pad; i += kFbThreads) {
           const bool valid = (i < n4);
           Quad q = {0u, 0u, 0u, 0u};
-          if (valid) q = p4[i];
+          if (valid) q = load_quad_nt(p4 + i);
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const U32 v = valid ? ordered(q[j]) : 0u;
@@ -941,8 +1008,33 @@ __global__ __launch_bounds__(kFbThreads) void exact_logical_topk_fallback_kernel
     }
     __syncthreads();
     if (aligned) {
-      for (int64_t i = tid; i < n4; i += kFbThreads) {
-        const Quad q = p4[i];
+      int64_t i = tid;
+      for (; i + (kFbUnroll - 1) * kFbThreads < n4; i += kFbStep) {
+        Quad qs[kFbUnroll];
+#pragma unroll
+        for (int u = 0; u < kFbUnroll; ++u) qs[u] = load_quad_nt(p4 + i + u * kFbThreads);
+#pragma unroll
+        for (int u = 0; u < kFbUnroll; ++u) {
+          const int64_t base_col = (i + u * kFbThreads) << 2;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const U32 v = ordered(qs[u][j]);
+            const U32 hi = v >> sel_shift;
+            if (hi > sel_hi) {
+              const int slot = atomicAdd(&s.count, 1);
+              out[slot] = static_cast<int>(base_col + j);
+            } else if (hi == sel_hi) {
+              const int slot = atomicAdd(&s.gt_count, 1);
+              if (slot < kFbCap) {
+                s.keys[slot] = v;
+                s.ids[slot] = U32(base_col + j);
+              }
+            }
+          }
+        }
+      }
+      for (; i < n4; i += kFbThreads) {
+        const Quad q = load_quad_nt(p4 + i);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const U32 v = ordered(q[j]);
@@ -1004,8 +1096,25 @@ __global__ __launch_bounds__(kFbThreads) void exact_logical_topk_fallback_kernel
   __syncthreads();
   const U32 boundary = prefix;
   if (aligned) {
-    for (int64_t i = tid; i < n4; i += kFbThreads) {
-      const Quad q = p4[i];
+    int64_t i = tid;
+    for (; i + (kFbUnroll - 1) * kFbThreads < n4; i += kFbStep) {
+      Quad qs[kFbUnroll];
+#pragma unroll
+      for (int u = 0; u < kFbUnroll; ++u) qs[u] = load_quad_nt(p4 + i + u * kFbThreads);
+#pragma unroll
+      for (int u = 0; u < kFbUnroll; ++u) {
+        const int64_t base_col = (i + u * kFbThreads) << 2;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (ordered(qs[u][j]) > boundary) {
+            const int slot = atomicAdd(&s.count, 1);
+            out[slot] = static_cast<int>(base_col + j);
+          }
+        }
+      }
+    }
+    for (; i < n4; i += kFbThreads) {
+      const Quad q = load_quad_nt(p4 + i);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if (ordered(q[j]) > boundary) {

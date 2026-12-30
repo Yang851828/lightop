@@ -111,6 +111,42 @@ class TestVerifyLongCandidates(unittest.TestCase):
                     expected[row, :k] = torch.arange(start, start + k)
                 self.assertTrue(torch.equal(dest.cpu(), expected), (steps, width, turn))
 
+    def test_packed_gate_range(self):
+        # With strictly increasing scales, overflowing a rescaled gate
+        # would tie all scores and select the wrong end of the row.
+        d = self.device
+        width = 131104
+        pages = width // 32
+        data = torch.empty(pages, 4224, dtype=torch.uint8, device=d)
+        keys = data[:, :4096].view(torch.float8_e4m3fn)
+        data[:, 4096:].view(torch.float32).copy_(
+            torch.arange(1, width + 1, device=d).view(pages, 32)
+        )
+        cache = data.view(pages, 32, 1, 132)
+        table = torch.arange(pages, device=d, dtype=torch.int32).repeat(2, 1)
+        for steps in (6, 8):
+            rows = 2 * steps
+            counts = torch.full((rows,), width, device=d, dtype=torch.int32)
+            w = torch.zeros(rows, 64, device=d)
+            for value, gate in (
+                (448, 1.0),
+                (2**-9, 1.0),
+                (1, (1.0 - 2**-24) * 2.0**103),
+                (1, 2.0**103),
+                (1, -(2.0**103)),
+            ):
+                keys.fill_(value)
+                q = torch.full((rows, 64, 128), float(value), device=d).to(keys.dtype)
+                w[:, 0] = gate
+                out = csa_top1024(q, cache, w, counts, table, width)
+                self.assertIsNotNone(out)
+                start = width - 1024 if gate > 0 else 0
+                expected = torch.arange(start, start + 1024, dtype=torch.int32)
+                self.assertTrue(
+                    torch.equal(out.cpu(), expected.expand(rows, -1)),
+                    (steps, value, gate),
+                )
+
     def test_nonfinite_dot(self):
         # A NaN in any feature makes the dot a NaN. Its ReLU contribution
         # must be +0, so a poisoned prefix cannot outrank the finite suffix.

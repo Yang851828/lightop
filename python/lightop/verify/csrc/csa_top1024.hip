@@ -45,6 +45,7 @@ struct TileRange {
 
 using I4 = int __attribute__((ext_vector_type(4)));
 using U4 = unsigned __attribute__((ext_vector_type(4)));
+using F2 = float __attribute__((ext_vector_type(2)));
 using F4 = float __attribute__((ext_vector_type(4)));
 
 struct Args {
@@ -234,6 +235,41 @@ __global__ __launch_bounds__(256) void csa_pair_scores(
   // keeps the compiler from inserting a new VALU write next to the MMAC.
   F4 zero = {};
   asm volatile("" : "+v"(zero));
+  // For E4M3FN, 128 * 448^2 < 2^25. Scaling a finite dot by 2^-25
+  // makes clamp([0,1]) a packed ReLU. The smallest nonzero dot is at
+  // least 2^-18. Both the scaling and its inverse on the gates are exact.
+  // Use the original arithmetic if a gate could overflow or is nonfinite.
+  unsigned peak = 0;
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        peak = max(peak, __float_as_uint(gate[r][h][i]) & 0x7fffffffu);
+    }
+  }
+  const bool scale_gates = __all(peak < __float_as_uint(0x1p103f));
+  if (scale_gates) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+      for (int h = 0; h < 4; ++h)
+        gate[r][h] *= 0x1p25f;
+    }
+  }
+  F2 down = {0x1p-25f, 0x1p-25f};
+  asm volatile("" : "+v"(down));
+  auto relu = [&](F2 x) {
+    F2 y;
+    asm("v_pk_mul_f32 %0, %1, %2 clamp" : "=v"(y) : "v"(x), "v"(down));
+    return y;
+  };
+  auto fma_pair = [](F2 x, F2 w, F2 sum) {
+    F2 y;
+    asm("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(y) : "v"(x), "v"(w), "v"(sum));
+    return y;
+  };
   auto issue = [&](int id) {
     if (id < 0)
       return 0.f;
@@ -281,14 +317,29 @@ __global__ __launch_bounds__(256) void csa_pair_scores(
         const Tile &k = key[j];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-          F4 acc = {};
+          F4 acc = zero;
+          if (scale_gates) {
+            // Issue four independent products before reading the MMAC
+            // results. Keep the original FMA order within each head group.
+            F4 dots[4];
 #pragma unroll
-          for (int h = 0; h < 4; ++h) {
-            F4 dot = product(k, query[r][h], zero);
+            for (int h = 0; h < 4; ++h)
+              dots[h] = product(k, query[r][h], zero);
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
-              acc[i] =
-                  __builtin_fmaf(positive_dot(dot[i]), gate[r][h][i], acc[i]);
+            for (int h = 0; h < 4; ++h) {
+              acc.xy = fma_pair(relu(dots[h].xy), gate[r][h].xy, acc.xy);
+              acc.zw = fma_pair(relu(dots[h].zw), gate[r][h].zw, acc.zw);
+            }
+          } else {
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+              F4 dot = product(k, query[r][h], zero);
+#pragma unroll
+              for (int i = 0; i < 4; ++i)
+                acc[i] = __builtin_fmaf(positive_dot(dot[i]), gate[r][h][i],
+                                        acc[i]);
+            }
           }
           // Match the adjacent-head FP32 tree used by the reference scorers.
           // Reassociating the adds can change the last selected token.

@@ -133,8 +133,8 @@ def test_other_device_stream(api):
 @pytest.mark.parametrize("n", [130816, 131072])
 def test_256k_prefill_weight_layout(api, n):
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if props.multi_processor_count != 64:
-        pytest.skip("requires the 64 CU prefill specialization")
+    if props.multi_processor_count not in (64, 72):
+        pytest.skip("requires the 64 or 72 CU prefill specialization")
     m = 192
     q, k, w, scale = inputs(b=2, m=m, n=n)
     # Only the second 64-row tile in batch zero needs unscaled weights.
@@ -159,8 +159,8 @@ def test_256k_prefill_weight_layout(api, n):
 
 def test_256k_prefill_graph(api):
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if props.multi_processor_count != 64:
-        pytest.skip("requires the 64 CU prefill specialization")
+    if props.multi_processor_count not in (64, 72):
+        pytest.skip("requires the 64 or 72 CU prefill specialization")
     m, n = 128, 131072
     args = inputs(m=m, n=n)
     for _ in range(3):
@@ -172,3 +172,46 @@ def test_256k_prefill_graph(api):
     graph.replay()
     expected = api(*args, prefix=2 * n - 1, native=True)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("n", [4096, 65536, 131072])
+def test_bounded_prefill_logits(api, n):
+    from lightop import op
+
+    bounded = op.glm_xt_mqa_prefill_logits_bounded
+    m = 192
+    args = inputs(b=2, m=m, n=n)
+    args[2][0, 5, 31] = 1e31
+    # Non-monotone CP rows, one wholly empty tile, distinct batch bounds.
+    ends = torch.zeros(2, m, dtype=torch.int32, device="cuda")
+    ends[0, :64:8] = n
+    ends[0, 128:132] = torch.arange(254, 258, device="cuda")
+    ends[1, ::3] = n - 256
+    ends[1, 64] = 1
+    ref = op.glm_xt_mqa_prefill_logits(*args, 2 * n - 1, m)
+    out = bounded(*args, ends.flatten())
+    assert out.stride() == ref.stride()
+    valid = torch.arange(n, device="cuda") < ends[..., None]
+    assert not ((out.view(torch.int32) != ref.view(torch.int32)) & valid).any()
+    strided = ends.repeat(1, 2).flatten()[::2]
+    for invalid in (ends, ends.flatten().long(), ends.flatten()[:-1], strided):
+        with pytest.raises(RuntimeError, match="MQA ends"):
+            bounded(*args, invalid)
+
+
+def test_bounded_prefill_graph(api):
+    from lightop import op
+
+    m, n = 128, 4096
+    args = inputs(m=m, n=n)
+    ends = torch.zeros(m, device="cuda", dtype=torch.int32)
+    bounded = op.glm_xt_mqa_prefill_logits_bounded
+    bounded(*args, ends)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = bounded(*args, ends)
+    # A captured zero bound must not freeze the skip decision on replay.
+    ends.fill_(n)
+    graph.replay()
+    ref = op.glm_xt_mqa_prefill_logits(*args, 2 * n - 1, m)
+    assert torch.equal(out.view(torch.int32), ref.view(torch.int32))

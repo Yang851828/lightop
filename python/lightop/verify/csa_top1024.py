@@ -20,6 +20,7 @@ class _Args(ct.Structure):
         ("rows", INT),
         ("steps", INT),
         ("span", INT),
+        ("cu", INT),
     ]
 
 
@@ -116,6 +117,7 @@ def csa_top1024(query, cache, weights, counts, table, width, *, out=None):
             rows,
             steps,
             span,
+            cu,
         )
         launch(_module(), ct.byref(args), hist.data_ptr(), out.data_ptr(), staged)
     return out

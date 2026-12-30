@@ -57,6 +57,60 @@ class TestVerifyLongCandidates(unittest.TestCase):
                 expected[row, :size] = torch.arange(start, start + size)
             self.assertTrue(torch.equal(dest.cpu(), expected))
 
+    def test_adaptive_pair_replay(self):
+        # Reuse the graph with both halves of a pair on opposite sides of
+        # a tiling threshold. Padding stays competitive throughout replay.
+        d = self.device
+        cu = torch.cuda.get_device_properties(d).multi_processor_count
+        for steps, width in ((6, 139264), (8, 135168), (8, 139264)):
+            rows = steps * 2
+            pages = width // 32
+            span = _score_span(rows, width, cu)
+            after = (5 * cu // steps + 1) * span
+            through = (3 * cu // steps) * (2 * span - 256)
+            wide = (7 * cu // steps + 1) * span
+            lengths = [0, width, 1024, 1025, 131072, 131073]
+            for edge in (after, through, wide, 4864 * (3 * cu // steps)):
+                lengths.extend((edge - 1, edge, edge + 1))
+            lengths = [min(width, max(0, x)) for x in lengths]
+            q = torch.ones(rows, 64, 128, device=d).to(torch.float8_e4m3fn)
+            w = torch.full((rows, 64), 1 / 8192, device=d)
+            data = torch.empty(pages, 4224, dtype=torch.uint8, device=d)
+            data[:, :4096].view(q.dtype).fill_(1)
+            cache = data.view(pages, 32, 1, 132)
+            table = torch.arange(pages, device=d, dtype=torch.int32).repeat(2, 1)
+            counts = torch.full((rows,), width, device=d, dtype=torch.int32)
+            scales = data[:, 4096:].view(torch.float32)
+            scales.fill_(1)
+            dest = csa_top1024(q, cache, w, counts, table, width)
+            self.assertIsNotNone(dest)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                csa_top1024(q, cache, w, counts, table, width, out=dest)
+
+            # Alternate a uniform long batch with a mixed batch. A switch
+            # must not leave the previous tile size in an unused bin.
+            for turn in range(8):
+                if turn % 2:
+                    live = [131072, 131073] * steps
+                else:
+                    offset = 5 * (turn // 2)
+                    live = [lengths[(i + offset) % len(lengths)] for i in range(rows)]
+                counts.copy_(torch.tensor(live, dtype=torch.int32))
+                tied = turn in (3, 4)
+                if tied:
+                    # A single bin stresses the packed 16-bit partial sums.
+                    scales.fill_(1)
+                else:
+                    scales.copy_(torch.arange(width, device=d).view(pages, 32))
+                graph.replay()
+                expected = torch.full((rows, 1024), -1, dtype=torch.int32)
+                for row, n in enumerate(live):
+                    k = min(n, 1024)
+                    start = 0 if tied else n - k
+                    expected[row, :k] = torch.arange(start, start + k)
+                self.assertTrue(torch.equal(dest.cpu(), expected), (steps, width, turn))
+
     def test_nonfinite_dot(self):
         # A NaN in any feature makes the dot a NaN. Its ReLU contribution
         # must be +0, so a poisoned prefix cannot outrank the finite suffix.

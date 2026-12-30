@@ -12,7 +12,36 @@ namespace {
 // match the live-prefix bound in csa_pick_long on every graph replay.
 constexpr int kLongSpan = 2048;
 constexpr int kWideSpan = 2560;
-static_assert(kWideSpan <= UINT16_MAX);
+// Reuse Q for almost two tiles, leaving one 256-column strip of
+// headroom for the longer block. Keep the original grid and hist stride.
+__host__ __device__ constexpr int expanded(int span) { return 2 * span - 256; }
+
+struct TileRange {
+  int after, through, wide_after, wide_through;
+  int pairs;
+
+  __device__ int select(int base, int upper) const {
+    if (after < upper && upper <= through)
+      return expanded(base);
+    // A padded graph may have selected 2048 for its allocation even
+    // when the live prefix can fill three blocks per CU at 4864.
+    if (base == kLongSpan && wide_after < upper && upper <= wide_through)
+      return expanded(kWideSpan);
+    return base;
+  }
+
+  // One lane per pair votes on the live lengths at every replay. Mixed
+  // tiles leave a long tail, so expand only on a unanimous wave.
+  __device__ int uniform_span(int base, const int *counts) const {
+    if (pairs > 64)
+      return base;
+    const int lane = threadIdx.x % 64;
+    const int row = lane < pairs ? 2 * lane : 0;
+    const int tile = select(base, max(counts[row], counts[row + 1]));
+    const int first = __builtin_amdgcn_readfirstlane(tile);
+    return __all(tile == first) ? first : base;
+  }
+};
 
 using I4 = int __attribute__((ext_vector_type(4)));
 using U4 = unsigned __attribute__((ext_vector_type(4)));
@@ -33,6 +62,7 @@ struct Args {
   int rows;
   int steps;
   int span;
+  int cu;
 };
 
 #define WAIT(instr)                                                            \
@@ -46,6 +76,7 @@ __device__ __forceinline__ int uniform(int x) {
   return __builtin_amdgcn_readfirstlane(x);
 }
 
+template <bool FullPage = false>
 __device__ __forceinline__ void matrix_copy(uint8_t *lds, const uint8_t *src) {
 #if defined(__gfx938__)
   const uintptr_t p = reinterpret_cast<uintptr_t>(src);
@@ -53,23 +84,41 @@ __device__ __forceinline__ void matrix_copy(uint8_t *lds, const uint8_t *src) {
              static_cast<unsigned>(uniform((p >> 32) & 0xffff)), 128u, 0u};
   int offset = uniform(reinterpret_cast<uintptr_t>(lds)) | 0x80000000u;
   // Wait five cycles after the last VGPR-to-SGPR write to the descriptor.
-  asm volatile("s_nop 4\n\t"
-               "matrix_load_128x16_b8 %0, %1, moffset:0 t lds\n\t"
-               :
-               : "s"(desc), "s"(offset)
-               : "memory");
+  if constexpr (FullPage) {
+    // Both 16-row reads use the same 128-byte row stride. The source
+    // offset counts rows, while the LDS destination is byte addressed.
+    asm volatile("s_nop 4\n\t"
+                 "matrix_load_128x16_b8 %0, %1, moffset:0 t lds\n\t"
+                 "matrix_load_128x16_b8 %0, %2, moffset:16 t lds"
+                 :
+                 : "s"(desc), "s"(offset), "s"(offset + 2048)
+                 : "memory");
+  } else {
+    asm volatile("s_nop 4\n\t"
+                 "matrix_load_128x16_b8 %0, %1, moffset:0 t lds"
+                 :
+                 : "s"(desc), "s"(offset)
+                 : "memory");
+  }
 #endif
 }
 
-__device__ __forceinline__ I4 transposed(uint8_t *lds) {
-  I4 value = {};
+struct Tile {
+  I4 x[2];
+};
+
+// Read both halves of a 16-row tile with a single m0 setup.
+__device__ __forceinline__ Tile transposed(uint8_t *lds) {
+  Tile value = {};
 #if defined(__gfx938__)
   const int off = uniform(reinterpret_cast<uintptr_t>(lds));
-  asm volatile("s_add_u32 m0, %1, 0x80000000\n\t"
+  asm volatile("s_add_u32 m0, %2, 0x80000000\n\t"
                "s_nop 0\n\t"
                "ds_read_matrix_trans_format %0, m0 offset:0 element:0x1 "
                "row:0x3 col:0x1 alt:0x0\n\t"
-               : "=v"(value)
+               "ds_read_matrix_trans_format %1, m0 offset:1024 element:0x1 "
+               "row:0x3 col:0x1 alt:0x0"
+               : "=v"(value.x[0]), "=v"(value.x[1])
                : "s"(off)
                : "memory");
 #endif
@@ -87,10 +136,6 @@ __device__ __forceinline__ float positive_dot(float v) {
   return fmaxf(v, 0.f);
 #endif
 }
-
-struct Tile {
-  I4 x[2];
-};
 
 // The first MMAC reads a shared zero accumulator into a fresh destination,
 // avoiding the register-pair zero copy an in-place accumulator needs. All
@@ -119,11 +164,13 @@ __device__ __forceinline__ F4 product(const Tile &q, const Tile &k,
 // wave. Each tile spans two independent physical 32-slot pages. Reversing
 // MMAC operands puts four heads (one key) in each lane's accumulator.
 template <int Span>
-__global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
+__global__ __launch_bounds__(256) void csa_pair_scores(
+    Args a, unsigned *hist, TileRange range) {
   const int row = blockIdx.x * 2;
-  const int start = blockIdx.y * Span;
   const int len[2] = {a.lengths[row], a.lengths[row + 1]};
   const int upper = min(a.columns, max(len[0], len[1]));
+  const int span = Span > 1024 ? range.uniform_span(Span, a.lengths) : Span;
+  const int start = blockIdx.y * span;
   if (start >= upper)
     return;
   // Spread hot bins across banks. Long rows trade replicas for a wider
@@ -143,18 +190,27 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   extern __shared__ __align__(1024) uint8_t scratch[];
   // Each wave handles two adjacent pages per 256-column strip. Gather
   // their IDs once while staging Q, then broadcast from the owning lane.
-  constexpr int kParts = Span / 256;
-  static_assert(Span % 256 == 0 && 2 * kParts <= 64);
+  const int parts = span / 256;
+  static_assert(Span % 256 == 0 && 2 * (expanded(kWideSpan) / 256) <= 64);
   const int first = start + wave * 64;
   const int page0 = first / 32;
   const int idx = page0 + (lane / 2) * 8 + lane % 2;
   const int page =
-      lane < 2 * kParts && idx < a.table_width && idx * 32 < upper
+      lane < 2 * parts && idx < a.table_width && idx * 32 < upper
           ? table[idx]
           : -1;
   const int cached = unsigned(page) < unsigned(a.pages) ? page : -1;
   Tile query[2][4];
+  // Issue the independent gate loads before the Q staging barrier.
   F4 gate[2][4];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      const int head = (row + r) * 64 + h * 16 + lane / 16 * 4;
+      gate[r][h] = *reinterpret_cast<const F4 *>(a.weights + head);
+    }
+  }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     const int offset = r * 8192 + wave * 2048;
@@ -166,11 +222,7 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   for (int r = 0; r < 2; ++r) {
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
-      auto src = scratch + r * 8192 + h * 2048;
-      query[r][h].x[0] = transposed(src);
-      query[r][h].x[1] = transposed(src + 1024);
-      const int head = (row + r) * 64 + h * 16 + lane / 16 * 4;
-      gate[r][h] = *reinterpret_cast<const F4 *>(a.weights + head);
+      query[r][h] = transposed(scratch + r * 8192 + h * 2048);
     }
   }
   WAIT("s_waitcnt lgkmcnt(0)");
@@ -186,8 +238,7 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
     if (id < 0)
       return 0.f;
     auto kv = a.cache + id * a.page_stride;
-    matrix_copy(local, kv);
-    matrix_copy(local + 2048, kv + 2048);
+    matrix_copy<true>(local, kv);
     return reinterpret_cast<const float *>(kv + 4096)[lane % 32];
   };
   auto page_id = [&](int t) {
@@ -196,7 +247,7 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   int pending = page_id(0);
   float carried = issue(pending);
 #pragma unroll 2
-  for (int part = 0; part < kParts; ++part) {
+  for (int part = 0; part < parts; ++part) {
     const int base = first + part * 256;
     if (base >= upper)
       break;
@@ -208,7 +259,7 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
       if (lane / 32 == p)
         scale = carried;
       const int next = 2 * part + p + 1;
-      pending = next < 2 * kParts ? page_id(next) : -1;
+      pending = next < 2 * parts ? page_id(next) : -1;
       WAIT("s_waitcnt vmcnt(0)");
 
       Tile key[2];
@@ -216,7 +267,7 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
           auto src = local + j * 2048;
-          key[j] = Tile{{transposed(src), transposed(src + 1024)}};
+          key[j] = transposed(src);
         }
         WAIT("s_waitcnt lgkmcnt(0)");
       }
@@ -281,6 +332,10 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
 #pragma unroll
     for (int j = 0; j < replicas; ++j)
       total += bins[j][bin ^ (j * 8)];
+    // The magnitude band saturates at width/2 - 1. Bin zero is unused
+    // and carries the actual tile size to the selector for this replay.
+    if (Span > 1024 && bin == 0 && blockIdx.y == 0)
+      total = span;
     hist[(blockIdx.x * gridDim.y + blockIdx.y) * width + bin] = total;
   }
 }
@@ -317,7 +372,6 @@ struct Args {
   int64_t stride;
   int columns;
   unsigned groups;
-  int span;
 };
 
 struct Pair {
@@ -766,6 +820,27 @@ __device__ __forceinline__ void publish_exact(Storage &sm, int32_t *out,
   }
 }
 
+// Keep each packed half below 65536, even if all scores are equal.
+template <unsigned batch>
+__device__ __forceinline__ unsigned sum_bins(const unsigned *hist,
+                                              unsigned limit, unsigned shift) {
+  constexpr unsigned width = kBins / 2;
+  unsigned count = 0;
+  unsigned g = threadIdx.x / width;
+  for (; g + 2 * (batch - 1) < limit; g += 2 * batch) {
+    unsigned packed = 0;
+#pragma unroll
+    for (unsigned j = 0; j < batch; ++j)
+      packed += hist[(g + 2 * j) * width];
+    count += (packed >> shift) & 0xffffu;
+  }
+  unsigned rest = 0;
+#pragma unroll 4
+  for (; g < limit; g += 2)
+    rest += hist[g * width];
+  return count + ((rest >> shift) & 0xffffu);
+}
+
 // Unpack bounded batches before summing. A whole row can overflow either half.
 template <bool Staged>
 __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
@@ -787,34 +862,29 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   using Hist = csa_pair::Long;
   constexpr unsigned width = Hist::last - Hist::first + 1;
   static_assert(2 * width == kBins);
-  const unsigned *hist =
-      a.hist + (r / 2) * a.groups * width + width - 1 - (t % width);
-  const unsigned limit = a.span == kWideSpan
-                             ? (n + kWideSpan - 1) / kWideSpan
-                             : (n + kLongSpan - 1) / kLongSpan;
-  // Sum packed row pairs in small batches. Neither half can carry into
-  // its neighbor within a batch, even when every key lands in one bin.
-  constexpr unsigned batch = 16;
-  static_assert(batch * kWideSpan <= UINT16_MAX);
+  // A live row above K always has a first tile. Its unused low bin
+  // records the span chosen by the scorer, even with padded graph inputs.
+  const unsigned *pair = a.hist + (r / 2) * a.groups * width;
+  const unsigned tile = pair[0];
+  const unsigned limit = (n + tile - 1) / tile;
+  const unsigned *hist = pair + width - 1 - (t % width);
   const unsigned shift = (r & 1) * 16;
-  unsigned count = 0;
-  unsigned g = t / width;
-  for (; g + 2 * (batch - 1) < limit; g += 2 * batch) {
-    unsigned packed = 0;
-#pragma unroll
-    for (unsigned j = 0; j < batch; ++j)
-      packed += hist[(g + 2 * j) * width];
-    count += (packed >> shift) & 0xffffu;
-  }
-  unsigned rest = 0;
-#pragma unroll 4
-  for (; g < limit; g += 2)
-    rest += hist[g * width];
-  count += (rest >> shift) & 0xffffu;
+  static_assert(16 * kLongSpan <= UINT16_MAX);
+  constexpr unsigned narrow = UINT16_MAX / expanded(kLongSpan);
+  constexpr unsigned wide = UINT16_MAX / expanded(kWideSpan);
+  unsigned count;
+  if (tile == expanded(kLongSpan))
+    count = sum_bins<narrow>(hist, limit, shift);
+  else if (tile == kLongSpan)
+    count = sum_bins<16>(hist, limit, shift);
+  else
+    count = sum_bins<wide>(hist, limit, shift);
   sm.hist()[t] = count;
   __syncthreads();
   unsigned total = 0;
-  if (t >= Hist::first && t <= Hist::last) {
+  // Bins are loaded in descending order, so the metadata word
+  // corresponds to the last lane of the range. Keep the highest bin.
+  if (t >= Hist::first && t < Hist::last) {
     const unsigned b = t - Hist::first;
     total = sm.hist()[b] + sm.hist()[b + width];
   }
@@ -1101,17 +1171,27 @@ extern "C" int csa_top1024(const Args *a, unsigned *hist, int32_t *out, int stag
       int64_t(a->rows) * n > INT32_MAX || a->table_width < (n + 31) / 32)
     return hipErrorInvalidValue;
   const unsigned groups = (n + span - 1) / span;
-  const dim3 grid(a->rows / 2, groups);
+  const int pairs = a->rows / 2;
+  const dim3 grid(pairs, groups);
+  // Amortize Q staging when expanded tiles fit in three blocks per CU.
+  // Require six ordinary blocks per CU (eight for 2048 -> 4864),
+  // discounting a partial last tile. Only the thresholds are static.
+  const int slots = 3 * a->cu / pairs;
+  const TileRange range{(5 * a->cu / pairs + 1) * span,
+                        slots * expanded(span),
+                        (7 * a->cu / pairs + 1) * span,
+                        slots * expanded(kWideSpan),
+                        pairs};
   if (span == kWideSpan)
-    csa_pair_scores<kWideSpan><<<grid, 256, 16384, stream>>>(*a, hist);
+    csa_pair_scores<kWideSpan><<<grid, 256, 16384, stream>>>(*a, hist, range);
   else if (span == kLongSpan)
-    csa_pair_scores<kLongSpan><<<grid, 256, 16384, stream>>>(*a, hist);
+    csa_pair_scores<kLongSpan><<<grid, 256, 16384, stream>>>(*a, hist, range);
   else
-    csa_pair_scores<1024><<<grid, 256, 16384, stream>>>(*a, hist);
+    csa_pair_scores<1024><<<grid, 256, 16384, stream>>>(*a, hist, range);
   const auto status = hipGetLastError();
   if (status != hipSuccess)
     return status;
-  selector::Args pick{a->scores, a->lengths, out, hist, n, n, groups, span};
+  selector::Args pick{a->scores, a->lengths, out, hist, n, n, groups};
   if (n > UINT16_MAX && staged)
     selector::csa_pick_long<true><<<a->rows, 1024, 0, stream>>>(pick);
   else if (n > UINT16_MAX)

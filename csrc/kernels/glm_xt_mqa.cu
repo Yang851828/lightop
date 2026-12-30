@@ -26,6 +26,9 @@ using namespace lightop::mqa_fp8;
 
 // A 256K request has up to 128K compressed keys. The last partial
 // request can omit the final 256-key tile.
+// Negative denotes packed weights with a runtime key width. Zero retains
+// the original scalar layout, including the special 6554-row causal tail.
+constexpr int DynamicPacked = -1;
 constexpr int FullColumns = 131072;
 constexpr int TrimmedColumns = FullColumns - 256;
 
@@ -119,16 +122,22 @@ __device__ __forceinline__ int2 tile(unsigned block) {
 template<bool Compact>
 __device__ __forceinline__ int2 reordered_tile() {
     if constexpr(Compact)return cached_tail::tile(blockIdx.x);
-    constexpr unsigned group=4;
-    const unsigned flat=blockIdx.y*gridDim.x+blockIdx.x;
-    const unsigned base=(flat/(group*gridDim.x))*group;
-    const unsigned count=min(group,gridDim.y-base);
-    const unsigned within=flat-base*gridDim.x;
+    constexpr unsigned group = 4;
+    const unsigned base = (blockIdx.y / group) * group;
+    const unsigned count = min(group, gridDim.y - base);
+    const unsigned within = (blockIdx.y - base) * gridDim.x + blockIdx.x;
     // Successive query strips visit KV tiles in opposite directions.
-    const unsigned key_tile = within / count;
+    // Strip height is always 1..4. Avoid runtime division even at the tail.
+    unsigned key_tile;
+    switch (count) {
+    case 4: key_tile = within / 4; break;
+    case 3: key_tile = within / 3; break;
+    case 2: key_tile = within / 2; break;
+    default: key_tile = within; break;
+    }
     const bool reverse_keys = ((base / group) & 1u) != 0;
     return make_int2(reverse_keys ? gridDim.x - 1 - key_tile : key_tile,
-                     base + within % count);
+                     base + within - key_tile * count);
 }
 template <bool is_even_m, bool is_even_n, int AlignN = 4, bool HasBounds = false,
           bool CleanLogits = false, bool UnitScale = false, bool Fast = false, bool Compact = false,
@@ -170,7 +179,9 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
     if constexpr (!is_even_n)
         valid_n = tail_rows<256>(p.n - n0);
 
-    if (!Compact && n0 >= (int64_t(p.bounds_reserved) + m0 + 64) / 2) return;
+    // Packed is only used with a full prefix. Its optional bounds were
+    // checked before selecting the weight path in compute_tile.
+    if (!Compact && !Packed && n0 >= (int64_t(p.bounds_reserved) + m0 + 64) / 2) return;
     bool tile_full = false;
     if constexpr (HasBounds) {
         const TileWindow tile = classify_window<is_even_m, CleanLogits && MQA_WINDOW_FULL_BYPASS>(
@@ -528,7 +539,8 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
 
 
 template<bool Packed>
-__global__ void xt_prepare_head_weights(const float *weights, float *out, int m, int n) {
+__global__ void xt_prepare_head_weights(const float *weights, float *out, int m, int n,
+                                        const int32_t* ends) {
     const int64_t first_row = int64_t(blockIdx.y) * m + blockIdx.x * 64;
     const auto *input = reinterpret_cast<const float4 *>(weights + first_row * 64);
     __shared__ float tile[64][65];
@@ -569,8 +581,26 @@ __global__ void xt_prepare_head_weights(const float *weights, float *out, int m,
             out[storage_row * (n + 512) + column] = extreme ? tile[row][head] : tile[row][head] * 0x1p25f;
         }
     }
-    if (threadIdx.x == 0)
+    // Encode the upper tile count and the slow-weight flag in a single
+    // FP32 value. The count is exactly representable for every legal shape.
+    // Interleaved CP rows need not be monotone, so reduce the whole wave.
+    if constexpr (Packed) {
+        if (threadIdx.x < 64) {
+            int limit = n;
+            if (ends) {
+                limit = min(n, max(0, ends[first_row + threadIdx.x]));
+                #pragma unroll
+                for (int delta = 32; delta; delta >>= 1)
+                    limit = max(limit, __shfl_xor(limit, delta, 64));
+            }
+            if (threadIdx.x == 0) {
+                const float tiles = float((limit + 255) / 256);
+                out[(first_row + 63) * (n + 512) + n + 511] = extreme ? -tiles : tiles;
+            }
+        }
+    } else if (threadIdx.x == 0) {
         out[(first_row + 63) * (n + 512) + n + 511] = float(extreme);
+    }
 }
 template<bool Compact, bool FinalRows = false, bool Packed = false>
 __device__ __forceinline__ void compute_tile(MqaFp8Params p,uint8_t* tile) {
@@ -581,7 +611,13 @@ __device__ __forceinline__ void compute_tile(MqaFp8Params p,uint8_t* tile) {
         p.out_stride_m = cached_tail::columns + 512;
     }
     int64_t row=int64_t(blockIdx.z)*p.m+(FinalRows ? int64_t(cached_tail::query_tiles) : int64_t(reordered_tile<Compact>().y))*64;
-    if(p.out[(row+63)*p.out_stride_m+p.n+511]!=0.f)
+    const float meta = p.out[(row + 63) * p.out_stride_m + p.n + 511];
+    if constexpr (Packed) {
+        // Skip only tiles outside every query's exclusive end. The selector
+        // still masks individual rows of a partly visible tile.
+        if (reordered_tile<false>().x >= fabsf(meta)) return;
+    }
+    if (Packed ? meta < 0.f : meta != 0.f)
         mqa_fp8_body<true,true,4,false,false,false,false,Compact,FinalRows,Packed>(p,tile);
     else
         mqa_fp8_body<true,true,4,false,false,false,true,Compact,FinalRows,Packed>(p,tile);
@@ -590,7 +626,7 @@ __device__ __forceinline__ void compute_tile(MqaFp8Params p,uint8_t* tile) {
 template<int PackedColumns>
 __global__ __launch_bounds__(256) void xt_mqa(MqaFp8Params p){
     __shared__ __align__(256) uint8_t tile[16384];
-    if constexpr (PackedColumns != 0) {
+    if constexpr (PackedColumns > 0) {
         p.n = PackedColumns;
         p.out_stride_m = PackedColumns + 512;
     }
@@ -606,7 +642,7 @@ __global__ __launch_bounds__(256) void xt_mqa_causal(MqaFp8Params p){
 template<int PackedColumns>
 int run_xt_score(const uint8_t *q, const uint8_t *k, const float *w, const float *scale,
                       float *out, int padded_m, int n, int prefix, int batch, hipStream_t stream) {
-    if constexpr (PackedColumns != 0) {
+    if constexpr (PackedColumns > 0) {
         if (n != PackedColumns) return hipErrorInvalidValue;
     }
     if (padded_m % 64 || n % 256 || n <= 0 || padded_m <= 0 || batch <= 0) return -1;
@@ -627,15 +663,17 @@ int run_xt_score(const uint8_t *q, const uint8_t *k, const float *w, const float
 }
 template<bool Packed>
 int run_xt_guard(const uint8_t*q,const uint8_t*k,const float*w,const float*scale,float*out,
-                            int m,int n,int prefix,int batch,hipStream_t stream) {
+                            int m,int n,int prefix,int batch, hipStream_t stream,
+                      const int32_t* ends) {
     if(m <= 0 || m % 64 || n <= 0 || n % 256 || batch <= 0)return hipErrorInvalidValue;
-    xt_prepare_head_weights<Packed><<<dim3(m/64,batch),256,0,stream>>>(w,out,m,n);
+    xt_prepare_head_weights<Packed><<<dim3(m/64,batch),256,0,stream>>>(w,out,m,n,ends);
     return hipGetLastError();
 }
 template<int PackedColumns>
 int run_xt(const uint8_t*q,const uint8_t*k,const float*w,const float*scale,float*out,
-                      int m,int n,int prefix,int batch,hipStream_t stream) {
-    int status=run_xt_guard<PackedColumns != 0>(q,k,w,scale,out,m,n,prefix,batch,stream);
+                      int m,int n,int prefix,int batch, hipStream_t stream,
+                      const int32_t* ends) {
+    int status=run_xt_guard<PackedColumns != 0>(q,k,w,scale,out,m,n,prefix,batch,stream,ends);
     if(status)return status;
     return run_xt_score<PackedColumns>(q,k,w,scale,out,m,n,prefix,batch,stream);
 }
@@ -645,8 +683,9 @@ int run_xt(const uint8_t*q,const uint8_t*k,const float*w,const float*scale,float
 #endif
 
 namespace lightop::glm_xt_mqa {
-at::Tensor logits(const at::Tensor& q,const at::Tensor& keys,
- const at::Tensor& weights,const at::Tensor& scale,int64_t prefix,int64_t tail) {
+static at::Tensor logits_impl(const at::Tensor& q,const at::Tensor& keys,
+ const at::Tensor& weights,const at::Tensor& scale,int64_t prefix,int64_t tail,
+ const at::Tensor* ends) {
  TORCH_CHECK(q.is_cuda() && q.dim()==4 && q.scalar_type()==at::kFloat8_e4m3fn,
    "MQA native Q must be HIP E4M3FN [B,M,64,128]");
  const c10::cuda::CUDAGuard guard(q.device());
@@ -665,21 +704,45 @@ at::Tensor logits(const at::Tensor& q,const at::Tensor& keys,
  check(q,at::kFloat8_e4m3fn,{b,m,64,128});check(keys,at::kFloat8_e4m3fn,{b,n,128});
  check(weights,at::kFloat,{b,m,64});check(scale,at::kFloat,{b,n});
  TORCH_CHECK(!(m==6592 && n==65536 && prefix==124518 && tail>6554),"compact MQA defines only the 6554 logical tail rows");
+ if (ends) {
+     TORCH_CHECK(ends->device() == q.device() && ends->scalar_type() == at::kInt &&
+                 ends->dim() == 1 && ends->numel() == b * m && ends->is_contiguous(),
+                 "MQA ends must be contiguous int32 [B*M] on the query device");
+ }
  auto out=at::empty({b,m,n+512},weights.options());
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
  // The public scorer also supports causal, compact-tail and smaller cases.
  // Keep those on their original layout and pair preparation with its reader.
  using namespace lightop::glm_xt_mqa_detail;
  auto run = run_xt<0>;
- if (properties.multiProcessorCount == 64 && m >= 128 && prefix >= 2 * n) {
-     if (n == FullColumns) run = run_xt<FullColumns>;
-     if (n == TrimmedColumns) run = run_xt<TrimmedColumns>;
+ const int cu = properties.multiProcessorCount;
+ if ((cu == 64 || cu == 72) && n <= FullColumns && prefix >= 2 * n) {
+     run = run_xt<DynamicPacked>;
+     if (m >= 128 && n == FullColumns) run = run_xt<FullColumns>;
+     if (m >= 128 && n == TrimmedColumns) run = run_xt<TrimmedColumns>;
  }
  int rc=run(reinterpret_cast<const uint8_t*>(q.data_ptr()),
    reinterpret_cast<const uint8_t*>(keys.data_ptr()),weights.data_ptr<float>(),scale.data_ptr<float>(),
-   out.data_ptr<float>(),m,n,prefix,b,at::cuda::getCurrentCUDAStream());
+   out.data_ptr<float>(),m,n,prefix,b,at::cuda::getCurrentCUDAStream(),
+   ends ? ends->data_ptr<int32_t>() : nullptr);
  TORCH_CHECK(rc==hipSuccess,"MQA HIP launch failed: ",hipGetErrorString(static_cast<hipError_t>(rc)));
 #endif
  return out.slice(1,0,tail).slice(2,0,n);
+}
+
+at::Tensor logits(const at::Tensor& q, const at::Tensor& keys,
+                  const at::Tensor& weights, const at::Tensor& scale,
+                  int64_t prefix, int64_t tail) {
+    return logits_impl(q, keys, weights, scale, prefix, tail, nullptr);
+}
+
+// Only logits before the per-row exclusive ends are defined. Keep this
+// entry point separate so older callers still get the full-width result.
+at::Tensor bounded_logits(const at::Tensor& q, const at::Tensor& keys,
+                          const at::Tensor& weights, const at::Tensor& scale,
+                          const at::Tensor& ends) {
+    const int64_t n = keys.dim() == 3 ? keys.size(1) : 0;
+    const int64_t m = q.dim() == 4 ? q.size(1) : 0;
+    return logits_impl(q, keys, weights, scale, 2 * n, m, &ends);
 }
 } // namespace lightop::glm_xt_mqa

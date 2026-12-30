@@ -110,6 +110,31 @@ __device__ __forceinline__ void choose_digit(Shared &s, int shift) {
   __syncthreads();
 }
 
+// For long 128K prefill rows only, estimate a lower cut with one histogram
+// anchored on the sample maximum. Only the population check on the full row
+// can accept the proposal. A saturated or unrepresentative sample is safe.
+__device__ __forceinline__ U32 propose_prefill(const U32 (&values)[4], Shared &s) {
+  const int tid = threadIdx.x;
+  if (!tid) s.unique_val = 0;
+  __syncthreads();
+  U32 peak = max(max(values[0], values[1]), max(values[2], values[3]));
+#pragma unroll
+  for (int d = 32; d; d >>= 1) peak = max(peak, __shfl_xor(peak, d, 64));
+  if ((tid & 63) == 0) atomicMax(&s.unique_val, peak);
+  clear_hist(s);
+  constexpr int shift = 18;
+  const U32 last = s.unique_val >> shift;
+  const U32 base = last - min(255u, last);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const U32 bin = values[i] >> shift;
+    if (bin >= base) atomicAdd(&s.hist[bin - base], 1u);
+  }
+  choose_digit(s, shift);
+  return (base << shift) + s.cut;
+}
+
+template <bool Prefill>
 __device__ __forceinline__ U32 propose(const U32 *p, int n, int k, Shared &s) {
   constexpr int kGroup = 8;
   const int tid = threadIdx.x;
@@ -128,6 +153,9 @@ __device__ __forceinline__ U32 propose(const U32 *p, int n, int k, Shared &s) {
     s.rank = r;
     s.cut = 0;
   }
+  if constexpr (Prefill) {
+    if (n >= 57344) return propose_prefill(values, s);
+  }
   for (int shift = 24; shift >= 8; shift -= 8) {
     clear_hist(s);
     const U32 cut = s.cut;
@@ -141,9 +169,89 @@ __device__ __forceinline__ U32 propose(const U32 *p, int n, int k, Shared &s) {
   return s.cut;
 }
 
-__device__ __forceinline__ void finish_cached(int n, int k, int *out, Shared &s) {
+__device__ __forceinline__ void emit_selected(
+    int n, int *out, Shared &s, U32 boundary, U32 min_inv_id) {
   const int tid = threadIdx.x;
   const int lane = tid & 63;
+  const int n_round = (n + kThreads - 1) & ~(kThreads - 1);
+  for (int i = tid; i < n_round; i += kThreads) {
+    bool take = false;
+    U32 col = 0;
+    if (i < n) {
+      const U32 x = s.keys[i];
+      col = s.ids[i];
+      take = (x > boundary) || (x == boundary && ~col >= min_inv_id);
+    }
+    const uint64_t bm = __ballot(take);
+    if (bm != 0ull) {
+      int base = 0;
+      if (lane == 0) base = atomicAdd(&s.count, static_cast<int>(__popcll(bm)));
+      base = __builtin_amdgcn_readfirstlane(base);
+      if (take) {
+        const int off = static_cast<int>(
+            __mbcnt_hi(static_cast<U32>(bm >> 32), __mbcnt_lo(static_cast<U32>(bm), 0u)));
+        out[base + off] = static_cast<int>(col);
+      }
+    }
+  }
+}
+
+// Accepted candidates are strictly above pivot. Select the 15-bit interval
+// containing rank k, then rank ONLY that interval with all 32 bits and the
+// original column IDs. Fall back before changing any keys or writing output
+// if the last bin saturates or more than one wave is needed.
+__device__ __forceinline__ bool finish_prefill(
+    int n, int k, U32 pivot, int *out, Shared &s) {
+  constexpr int shift = 15;
+  const int tid = threadIdx.x;
+  if (!tid) {
+    s.rank = k;
+    s.count = 0;
+    s.cut = 0;
+  }
+  clear_hist(s);
+  for (int i = tid; i < n; i += kThreads) {
+    atomicAdd(&s.hist[min(255u, (s.keys[i] - pivot) >> shift)], 1u);
+  }
+  choose_digit(s, 0);
+  const U32 bin = s.cut;
+  const int size = s.tied;
+  const int rank = s.rank;
+  if (bin == 255 || size > 64) return false;
+
+  // Now use two non-overlapping 64-entry regions of the old histogram.
+  __syncthreads();
+  for (int i = tid; i < n; i += kThreads) {
+    if (((s.keys[i] - pivot) >> shift) == bin) {
+      const int pos = atomicAdd(&s.count, 1);
+      s.hist[pos] = s.keys[i];
+      s.hist[pos + 64] = s.ids[i];
+    }
+  }
+  __syncthreads();
+  if (tid < 64) {
+    const int src = min(tid, size - 1);
+    const U32 key = s.hist[src];
+    const U32 id = s.hist[src + 64];
+    int better = 0;
+    for (int i = 0; i < size; ++i) {
+      const U32 other = __shfl(key, i, 64);
+      const U32 col = __shfl(id, i, 64);
+      better += other > key || (other == key && col < id);
+    }
+    if (tid < size && better == rank - 1) {
+      s.unique_val = key;
+      s.cut = id;
+    }
+    if (!tid) s.count = 0;
+  }
+  __syncthreads();
+  emit_selected(n, out, s, s.unique_val, ~s.cut);
+  return true;
+}
+
+__device__ __forceinline__ void finish_cached(int n, int k, int *out, Shared &s) {
+  const int tid = threadIdx.x;
   const int n_round = (n + kThreads - 1) & ~(kThreads - 1);
   __syncthreads();
   if (!tid) {
@@ -201,26 +309,7 @@ __device__ __forceinline__ void finish_cached(int n, int k, int *out, Shared &s)
     }
     min_inv_id = hit_unique_id ? s.unique_val : s.cut;
   }
-  for (int i = tid; i < n_round; i += kThreads) {
-    bool take = false;
-    U32 col = 0;
-    if (i < n) {
-      const U32 x = s.keys[i];
-      col = s.ids[i];
-      take = (x > boundary) || (x == boundary && ~col >= min_inv_id);
-    }
-    const uint64_t bm = __ballot(take);
-    if (bm != 0ull) {
-      int base = 0;
-      if (lane == 0) base = atomicAdd(&s.count, static_cast<int>(__popcll(bm)));
-      base = __builtin_amdgcn_readfirstlane(base);
-      if (take) {
-        const int off = static_cast<int>(
-            __mbcnt_hi(static_cast<U32>(bm >> 32), __mbcnt_lo(static_cast<U32>(bm), 0u)));
-        out[base + off] = static_cast<int>(col);
-      }
-    }
-  }
+  emit_selected(n, out, s, boundary, min_inv_id);
 }
 
 // 2-pass 11-bit coarse-histogram fallback (aliased into s.keys[0..2047], 0 extra LDS).
@@ -446,6 +535,28 @@ __device__ __forceinline__ bool coarse_fallback_prep(
   return false;
 }
 
+// Load independent groups before examining them. Clamp every speculative
+// read to the last *visible* complete quad. The caller handles the 1-3 tail.
+template <bool Prefill, class Visit>
+__device__ __forceinline__ void scan_quads(const Quad *p, int n, Visit visit) {
+  constexpr int batch = Prefill ? 8 : 1;
+  for (int base = threadIdx.x; base < n; base += batch * kThreads) {
+    Quad q[batch];
+#pragma unroll
+    for (int j = 0; j < batch; ++j) {
+      const int i = base + j * kThreads;
+      q[j] = p[Prefill ? min(i, n - 1) : i];
+    }
+    if constexpr (Prefill) __builtin_hcu_sched_barrier(0);
+#pragma unroll
+    for (int j = 0; j < batch; ++j) {
+      const int i = base + j * kThreads;
+      if (!Prefill || i < n) visit(q[j], i);
+    }
+  }
+}
+
+template <bool Prefill>
 __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
     const U32 *__restrict__ input,
     int stride,
@@ -482,7 +593,7 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
     run_cached = true;
   } else if (n >= kSamples && k <= kCapacity - 256 &&
              (reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
-    const U32 pivot = propose(p, n, k, s);
+    const U32 pivot = propose<Prefill>(p, n, k, s);
     if (!tid) {
       s.gt_count = 0;
       s.eq_count = 0;
@@ -494,8 +605,7 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
     const int n4 = n >> 2;
     if (pivot >= 0x80000000u) {
       const I32 raw_piv = static_cast<I32>(pivot ^ 0x80000000u);
-      for (int i = tid; i < n4; i += kThreads) {
-        const Quad q = p4[i];
+      scan_quads<Prefill>(p4, n4, [&](Quad q, int i) {
         const I32 m = max(max(static_cast<I32>(q[0]), static_cast<I32>(q[1])),
                           max(static_cast<I32>(q[2]), static_cast<I32>(q[3])));
         if (__builtin_expect(m >= raw_piv, 0)) {
@@ -513,10 +623,9 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
             }
           }
         }
-      }
+      });
     } else {
-      for (int i = tid; i < n4; i += kThreads) {
-        const Quad q = p4[i];
+      scan_quads<Prefill>(p4, n4, [&](Quad q, int i) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const U32 v = ordered(q[j]);
@@ -530,7 +639,7 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
             ++local_eq;
           }
         }
-      }
+      });
     }
     if (tid < (n & 3)) {
       const int col = (n4 << 2) + tid;
@@ -559,6 +668,9 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
     const int eq = s.eq_count;
     // Fast path 1: strictly > pivot staged in [k, kCapacity]
     if (gt >= k && gt <= kCapacity) {
+      if constexpr (Prefill) {
+        if (finish_prefill(gt, k, pivot, out, s)) return;
+      }
       staged_n = gt;
       run_cached = true;
     } else if (gt < k && gt + eq >= k) {
@@ -640,12 +752,16 @@ extern "C" int launch_exact_logical_topk(
   if (width <= 0 || stride < width || k <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  exact_logical_topk_kernel<<<rows, kThreads, 0, stream>>>(
-      static_cast<const U32 *>(input),
-      stride,
-      width,
-      static_cast<const int *>(ends),
-      static_cast<int *>(out),
-      k);
+  // GLM-XT 128K packed prefill has one 512-float padding area per row.
+  const bool prefill = k == 1024 && width >= 63488 && width <= 65536 &&
+                       width % 256 == 0 && stride == width + 512;
+  const auto *p = static_cast<const U32 *>(input);
+  const auto *bounds = static_cast<const int *>(ends);
+  auto *ids = static_cast<int *>(out);
+  if (prefill) {
+    exact_logical_topk_kernel<true><<<rows, kThreads, 0, stream>>>(p, stride, width, bounds, ids, k);
+  } else {
+    exact_logical_topk_kernel<false><<<rows, kThreads, 0, stream>>>(p, stride, width, bounds, ids, k);
+  }
   return static_cast<int>(hipGetLastError());
 }

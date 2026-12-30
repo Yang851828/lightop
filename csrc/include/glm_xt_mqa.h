@@ -4,4 +4,6 @@
 namespace lightop::glm_xt_mqa {
 at::Tensor logits(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                   const at::Tensor&, int64_t, int64_t);
+at::Tensor bounded_logits(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                          const at::Tensor&, const at::Tensor&);
 }

@@ -8,10 +8,11 @@
 #include <hip/hip_runtime.h>
 
 namespace {
-// Long rows amortize query loads and histogram traffic over twice as many
-// keys per block. Each packed half still counts at most kLongSpan keys.
+// A long row amortizes query loads over more pages. The grid span must
+// match the live-prefix bound in csa_pick_long on every graph replay.
 constexpr int kLongSpan = 2048;
-static_assert(kLongSpan % 256 == 0 && kLongSpan <= UINT16_MAX);
+constexpr int kWideSpan = 2560;
+static_assert(kWideSpan <= UINT16_MAX);
 
 using I4 = int __attribute__((ext_vector_type(4)));
 using U4 = unsigned __attribute__((ext_vector_type(4)));
@@ -31,6 +32,7 @@ struct Args {
   int pages;
   int rows;
   int steps;
+  int span;
 };
 
 #define WAIT(instr)                                                            \
@@ -90,16 +92,25 @@ struct Tile {
   I4 x[2];
 };
 
-__device__ __forceinline__ F4 product(const Tile &q, const Tile &k) {
-  F4 acc = {};
+// The first MMAC reads a shared zero accumulator into a fresh destination,
+// avoiding the register-pair zero copy an in-place accumulator needs. All
+// four steps stay in one asm block so their order and pairing are fixed.
+__device__ __forceinline__ F4 product(const Tile &q, const Tile &k,
+                                      const F4 &zero) {
+  F4 acc;
 #if defined(__gfx938__)
-#pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(q.x[i].xy, k.x[i].xy,
-                                                          acc, true, false);
-    acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(q.x[i].zw, k.x[i].zw,
-                                                          acc, true, false);
-  }
+  asm volatile(
+      "v_mmac_f32_16x16x32_fp8_fp8 %0, %1, %2, %3 lit\n\t"
+      "v_mmac_f32_16x16x32_fp8_fp8 %0, %4, %5, %0 lit\n\t"
+      "v_mmac_f32_16x16x32_fp8_fp8 %0, %6, %7, %0 lit\n\t"
+      "v_mmac_f32_16x16x32_fp8_fp8 %0, %8, %9, %0 lit"
+      : "=&v"(acc)
+      : "v"(q.x[0].xy), "v"(k.x[0].xy), "v"(zero),
+        "v"(q.x[0].zw), "v"(k.x[0].zw),
+        "v"(q.x[1].xy), "v"(k.x[1].xy),
+        "v"(q.x[1].zw), "v"(k.x[1].zw));
+#else
+  acc = {};
 #endif
   return acc;
 }
@@ -115,16 +126,19 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   const int upper = min(a.columns, max(len[0], len[1]));
   if (start >= upper)
     return;
-  // Stripe both packed counts across four replicas. XOR shifts a hot
-  // bucket to four different banks without changing the logical bin.
+  // Spread hot bins across banks. Long rows trade replicas for a wider
+  // exponent range to avoid full-row radix passes on clipped scores.
   // The query barrier below also makes this initialization visible.
-  __shared__ unsigned bins[4][256];
+  constexpr int width = Span > 1024 ? 512 : 256;
+  constexpr int replicas = 1024 / width;
+  using Hist = csa_pair::Histogram<width>;
+  __shared__ unsigned bins[replicas][width];
 #pragma unroll
-  for (int w = 0; w < 4; ++w)
-    bins[w][threadIdx.x] = 0;
+  for (int i = 0; i < replicas * width; i += 256)
+    bins[i / width][i % width + threadIdx.x] = 0;
   // Keep page bounds and the staging offset uniform within a wave.
   const int wave = uniform(threadIdx.x / 64), lane = threadIdx.x % 64;
-  const int replica = lane % 4;
+  const int replica = lane % replicas;
   const int *table = a.table + (row / a.steps) * a.table_stride;
   extern __shared__ __align__(1024) uint8_t scratch[];
   // Each wave handles two adjacent pages per 256-column strip. Gather
@@ -164,6 +178,10 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   // Stream pages across 64-key groups. The last page of a group
   // prefetches the first page of the next group for this same wave.
   auto local = scratch + wave * 4096;
+  // Materialize the zero vector before the page loop. The empty asm
+  // keeps the compiler from inserting a new VALU write next to the MMAC.
+  F4 zero = {};
+  asm volatile("" : "+v"(zero));
   auto issue = [&](int id) {
     if (id < 0)
       return 0.f;
@@ -215,7 +233,7 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
           F4 acc = {};
 #pragma unroll
           for (int h = 0; h < 4; ++h) {
-            F4 dot = product(k, query[r][h]);
+            F4 dot = product(k, query[r][h], zero);
 #pragma unroll
             for (int i = 0; i < 4; ++i)
               acc[i] =
@@ -248,7 +266,7 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
         const float score = (pair[hi] + other) * scale;
         a.scores[(row + r) * a.columns + col] = valid ? score : -INFINITY;
         if (valid) {
-          const unsigned bin = csa_pair::bucket(score) - 384;
+          const unsigned bin = Hist::bucket(score) - Hist::first;
           atomicAdd(&bins[replica][bin ^ (replica * 8)], 1u << (16 * r));
         }
       }
@@ -256,9 +274,15 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   }
   __syncthreads();
   // Each half sums to at most Span, so the low count cannot carry.
-  hist[(blockIdx.x * gridDim.y + blockIdx.y) * 256 + threadIdx.x] =
-      (bins[0][threadIdx.x] + bins[1][threadIdx.x ^ 8]) +
-      (bins[2][threadIdx.x ^ 16] + bins[3][threadIdx.x ^ 24]);
+#pragma unroll
+  for (int i = 0; i < width; i += 256) {
+    const int bin = i + threadIdx.x;
+    unsigned total = 0;
+#pragma unroll
+    for (int j = 0; j < replicas; ++j)
+      total += bins[j][bin ^ (j * 8)];
+    hist[(blockIdx.x * gridDim.y + blockIdx.y) * width + bin] = total;
+  }
 }
 #undef WAIT
 } // namespace
@@ -293,6 +317,7 @@ struct Args {
   int64_t stride;
   int columns;
   unsigned groups;
+  int span;
 };
 
 struct Pair {
@@ -303,7 +328,7 @@ struct Pair {
 template <unsigned Words, unsigned Capacity = kCap> struct Scratch {
   static constexpr unsigned kWords = Words * kBins;
   static __device__ __forceinline__ unsigned bin(float x) {
-    return csa_pair::bucket(x);
+    return csa_pair::Short::bucket(x);
   }
   unsigned greater[kWords];
   unsigned equal[kWords];
@@ -399,7 +424,7 @@ __device__ __forceinline__ CutKey refine_key(Scratch<Words> &sm, const float *ro
                                             unsigned population) {
   const int t = threadIdx.x;
   const int limit = Wide ? n : population;
-  const bool full = csa_pair::tail(cut);
+  const bool full = csa_pair::Short::tail(cut);
   unsigned threshold = 0;
   unsigned mask = 0;
   for (int shift = full ? 20 : 10; shift >= 0; shift -= 10) {
@@ -603,7 +628,7 @@ __device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
 // Each aligned vector belongs to a tile that the scorer wrote in full.
 // Padding is excluded from all votes and candidate stores.
 template <class Visit>
-__device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit) {
+__device__ __forceinline__ void visit_scores(const float *row, int n, Visit visit) {
   // Issue independent vector reads before the divergent LDS updates.
   // Only the last group needs per-column bounds checks.
   constexpr int batch = 4;
@@ -618,7 +643,7 @@ __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit)
     for (int k = 0; k < batch; ++k) {
 #pragma unroll
       for (int i = 0; i < 4; ++i)
-        visit(key(v[k][i]), unsigned(j + k * step + i));
+        visit(v[k][i], unsigned(j + k * step + i));
     }
   }
 #pragma unroll 1
@@ -627,12 +652,12 @@ __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit)
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       if (j + i < n)
-        visit(key(v[i]), unsigned(j + i));
+        visit(v[i], unsigned(j + i));
     }
   }
 }
 
-// Unpack each tile before summing. A whole row can overflow either half.
+// Unpack bounded batches before summing. A whole row can overflow either half.
 template <bool Staged>
 __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   constexpr unsigned words = 2;
@@ -649,18 +674,39 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
     return;
   }
   const float *row = a.scores + r * a.stride;
-  const unsigned *hist = a.hist + (r / 2) * a.groups * 256 + 255 - (t % 256);
-  const unsigned limit = (n + kLongSpan - 1) / kLongSpan;
+  using Hist = csa_pair::Long;
+  constexpr unsigned width = Hist::last - Hist::first + 1;
+  static_assert(2 * width == kBins);
+  const unsigned *hist =
+      a.hist + (r / 2) * a.groups * width + width - 1 - (t % width);
+  const unsigned limit = a.span == kWideSpan
+                             ? (n + kWideSpan - 1) / kWideSpan
+                             : (n + kLongSpan - 1) / kLongSpan;
+  // Sum packed row pairs in small batches. Neither half can carry into
+  // its neighbor within a batch, even when every key lands in one bin.
+  constexpr unsigned batch = 16;
+  static_assert(batch * kWideSpan <= UINT16_MAX);
+  const unsigned shift = (r & 1) * 16;
   unsigned count = 0;
-#pragma unroll 8
-  for (unsigned g = t / 256; g < limit; g += 4)
-    count += (hist[g * 256] >> ((r & 1) * 16)) & 0xffffu;
+  unsigned g = t / width;
+  for (; g + 2 * (batch - 1) < limit; g += 2 * batch) {
+    unsigned packed = 0;
+#pragma unroll
+    for (unsigned j = 0; j < batch; ++j)
+      packed += hist[(g + 2 * j) * width];
+    count += (packed >> shift) & 0xffffu;
+  }
+  unsigned rest = 0;
+#pragma unroll 4
+  for (; g < limit; g += 2)
+    rest += hist[g * width];
+  count += (rest >> shift) & 0xffffu;
   sm.hist[t] = count;
   __syncthreads();
   unsigned total = 0;
-  if (t >= 384 && t < 640) {
-    const unsigned b = t - 384;
-    total = sm.hist[b] + sm.hist[b + 256] + sm.hist[b + 512] + sm.hist[b + 768];
+  if (t >= Hist::first && t <= Hist::last) {
+    const unsigned b = t - Hist::first;
+    total = sm.hist[b] + sm.hist[b + width];
   }
   find_cut(sm, total, kK);
   const unsigned cut = sm.bucket;
@@ -672,22 +718,35 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   // Keep all keys in and above the cutoff bucket. If they do not fit,
   // narrow the interval by one radix digit and try again. Each retained
   // column carries its original index, so insertion order is immaterial.
-  unsigned lo = csa_pair::lower_bound_key(cut);
-  unsigned hi = cut == 639 ? ~0u : csa_pair::lower_bound_key(cut + 1) - 1;
+  unsigned lo = Hist::lower_bound_key(cut);
+  unsigned hi = cut == Hist::last ? ~0u : Hist::lower_bound_key(cut + 1) - 1;
   unsigned kept = 0;
-  for (int shift = csa_pair::tail(cut) ? 20 : 10;; shift -= 10) {
+  for (int shift = Hist::tail(cut) ? 20 : 10;; shift -= 10) {
     const unsigned eligible = (kK - sm.need) + sm.population;
     if (!kept && eligible <= capacity) {
       kept = eligible;
       if (t == 0)
         sm.size = 0;
       __syncthreads();
-      visit_keys(row, n, [&](unsigned v, unsigned col) {
-        if (v >= lo) {
-          const unsigned pos = atomicAdd(&sm.size, 1u);
-          sm.candidates[pos] = {v, col};
-        }
-      });
+      auto keep = [&](unsigned v, unsigned col) {
+        sm.candidates[atomicAdd(&sm.size, 1u)] = {v, col};
+      };
+      if (lo > 0x80000000u) {
+        // For a strictly positive floor, signed comparison of the raw bits
+        // rejects every negative value and both zeros. Only winners need
+        // the ordered key. This also preserves the bit ordering of NaNs.
+        const int floor = int(lo ^ 0x80000000u);
+        visit_scores(row, n, [&](float x, unsigned col) {
+          if (__float_as_int(x) >= floor)
+            keep(__float_as_uint(x) ^ 0x80000000u, col);
+        });
+      } else {
+        visit_scores(row, n, [&](float x, unsigned col) {
+          const unsigned v = key(x);
+          if (v >= lo)
+            keep(v, col);
+        });
+      }
       __syncthreads();
     }
     // If the whole bucket wins, its lower bound already selects exactly K.
@@ -695,15 +754,15 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
       break;
     sm.hist[t] = 0;
     __syncthreads();
-    auto vote = [&](unsigned v, unsigned) {
+    auto vote = [&](unsigned v) {
       if (lo <= v && v <= hi)
         add_votes(sm.hist, (v >> shift) & 1023u);
     };
     if (kept) {
       for (unsigned j = t; j < kept; j += kBins)
-        vote(sm.candidates[j].ordered, 0);
+        vote(sm.candidates[j].ordered);
     } else {
-      visit_keys(row, n, vote);
+      visit_scores(row, n, [&](float x, unsigned) { vote(key(x)); });
     }
     __syncthreads();
     find_cut(sm, sm.hist[kBins - 1 - t], sm.need);
@@ -887,21 +946,25 @@ __global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
 extern "C" int csa_top1024(const Args *a, unsigned *hist, int32_t *out, int staged,
                            hipStream_t stream) {
   const int n = a->columns;
-  const int span = n > UINT16_MAX ? kLongSpan : 1024;
+  const int span = a->span;
+  if (n > UINT16_MAX ? (span != kLongSpan && span != kWideSpan) : span != 1024)
+    return hipErrorInvalidValue;
   if (a->rows <= 0 || a->steps <= 0 || a->steps % 2 || a->rows % a->steps ||
-      n < 1024 || n > 65535 * span || n % 4 ||
+      n < 1024 || n > 65535 * kLongSpan || n % 4 ||
       int64_t(a->rows) * n > INT32_MAX || a->table_width < (n + 31) / 32)
     return hipErrorInvalidValue;
   const unsigned groups = (n + span - 1) / span;
   const dim3 grid(a->rows / 2, groups);
-  if (n > UINT16_MAX)
+  if (span == kWideSpan)
+    csa_pair_scores<kWideSpan><<<grid, 256, 16384, stream>>>(*a, hist);
+  else if (span == kLongSpan)
     csa_pair_scores<kLongSpan><<<grid, 256, 16384, stream>>>(*a, hist);
   else
     csa_pair_scores<1024><<<grid, 256, 16384, stream>>>(*a, hist);
   const auto status = hipGetLastError();
   if (status != hipSuccess)
     return status;
-  selector::Args pick{a->scores, a->lengths, out, hist, n, n, groups};
+  selector::Args pick{a->scores, a->lengths, out, hist, n, n, groups, span};
   if (n > UINT16_MAX && staged)
     selector::csa_pick_long<true><<<a->rows, 1024, 0, stream>>>(pick);
   else if (n > UINT16_MAX)

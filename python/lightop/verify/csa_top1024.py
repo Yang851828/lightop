@@ -19,6 +19,7 @@ class _Args(ct.Structure):
         ("pages", INT),
         ("rows", INT),
         ("steps", INT),
+        ("span", INT),
     ]
 
 
@@ -26,6 +27,26 @@ class _Args(ct.Structure):
 def _module():
     lib = library(SRC / "csa_top1024.hip", (SRC / "csa_pair_hist.cuh",))
     return bind(lib, "csa_top1024", [ct.POINTER(_Args), PTR, PTR, INT])
+
+
+def _score_span(rows, width, cu):
+    if width <= 65535:
+        return 1024
+
+    # With fewer than four row pairs, a padded graph can look busy even
+    # when the live prefix cannot fill the CUs with wider tiles.
+    if rows // 2 < 4:
+        return 2048
+
+    # A wide tile processes 25% more columns. Require at least 25% fewer
+    # waves to cover that cost with margin. Ignore the last partial tile
+    # in the baseline, since a few extra Verify tokens can start a new wave.
+    def waves(tiles):
+        return (rows // 2 * tiles + cu - 1) // cu
+
+    if cu > 0 and 4 * waves((width + 2559) // 2560) <= 3 * waves(width // 2048):
+        return 2560
+    return 2048
 
 
 def csa_top1024(query, cache, weights, counts, table, width, *, out=None):
@@ -39,8 +60,7 @@ def csa_top1024(query, cache, weights, counts, table, width, *, out=None):
     # Match the scorer's grid-Y span. Live counts may change on graph replay.
     if not gfx938(query) or type(width) is not int:
         return None
-    span = 2048 if width > 65535 else 1024
-    if not 1024 <= width <= 65535 * span:
+    if not 1024 <= width <= 65535 * 2048:
         return None
     if query.ndim != 3 or not 0 < query.size(0) <= (2**31 - 1) // width:
         return None
@@ -78,8 +98,11 @@ def csa_top1024(query, cache, weights, counts, table, width, *, out=None):
         raise ValueError("Expected disjoint aligned INT32 [rows, 1024] output")
     staged = out is not None
     with torch.cuda.device(d):
+        cu = torch.cuda.get_device_properties(d).multi_processor_count
+        span = _score_span(rows, width, cu)
+        bins = 512 if span > 1024 else 256
         scores = weights.new_empty((rows, width))
-        hist = counts.new_empty((rows // 2, (width + span - 1) // span, 256))
+        hist = counts.new_empty((rows // 2, (width + span - 1) // span, bins))
         if out is None:
             out = counts.new_empty((rows, 1024))
         tensors = query, cache, weights, counts, table, scores
@@ -92,6 +115,7 @@ def csa_top1024(query, cache, weights, counts, table, width, *, out=None):
             cache.size(0),
             rows,
             steps,
+            span,
         )
         launch(_module(), ct.byref(args), hist.data_ptr(), out.data_ptr(), staged)
     return out

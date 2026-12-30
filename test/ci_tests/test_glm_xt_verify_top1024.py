@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from lightop.verify.csa_top1024 import csa_top1024
+from lightop.verify.csa_top1024 import _score_span, csa_top1024
 
 
 class TestVerifyLongCandidates(unittest.TestCase):
@@ -15,6 +15,47 @@ class TestVerifyLongCandidates(unittest.TestCase):
         if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx938":
             self.skipTest("requires gfx938")
         self.device = device
+
+    def test_wide_tile_replay(self):
+        # Four row pairs: 3 waves of wide tiles vs 4 of regular tiles.
+        d = self.device
+        cu = torch.cuda.get_device_properties(d).multi_processor_count
+        width = 1920 * cu
+        if width <= 65535:
+            self.skipTest("not enough CUs for long-row geometry")
+        self.assertEqual(_score_span(8, width, cu), 2560)
+        self.assertEqual(_score_span(4, 2 * width, cu), 2048)
+        pages = width // 32
+        q = torch.ones(8, 64, 128, device=d).to(torch.float8_e4m3fn)
+        w = torch.full((8, 64), 1 / 8192, device=d)
+        flat = torch.empty(pages, 4224, dtype=torch.uint8, device=d)
+        flat[:, :4096].view(torch.float8_e4m3fn).fill_(1)
+        cache = flat.view(pages, 32, 1, 132)
+        table = torch.arange(pages, device=d, dtype=torch.int32)[None]
+        counts = torch.full((8,), width, device=d, dtype=torch.int32)
+        scales = flat[:, 4096:].view(torch.float32)
+        scales.fill_(1)
+        dest = csa_top1024(q, cache, w, counts, table, width)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            csa_top1024(q, cache, w, counts, table, width, out=dest)
+
+        # Keep all padding competitive and vary both halves of a packed bin.
+        lengths = [0, 1024, 2559, 2560, 2561, 65537, width - 1, width]
+        scores = torch.arange(width, dtype=torch.float32)
+        for reverse in (False, True):
+            if reverse:
+                scores = scores.flip(0)
+                lengths.reverse()
+            counts.copy_(torch.tensor(lengths, dtype=torch.int32))
+            scales.copy_(scores.view(pages, 32))
+            graph.replay()
+            expected = torch.full((8, 1024), -1, dtype=torch.int32)
+            for row, n in enumerate(lengths):
+                size = min(n, 1024)
+                start = 0 if reverse else n - size
+                expected[row, :size] = torch.arange(start, start + size)
+            self.assertTrue(torch.equal(dest.cpu(), expected))
 
     def test_nonfinite_dot(self):
         # A NaN in any feature makes the dot a NaN. Its ReLU contribution
@@ -123,8 +164,16 @@ class TestVerifyLongCandidates(unittest.TestCase):
             check(scores)
         # A clipped bucket must narrow before compaction. Both signs, both
         # tails and signed zeros use the same stable tie policy.
-        for factor in (2.0**-18, 1.0, 2.0**18):
+        for factor in (2.0**-24, 2.0**-12, 1.0, 2.0**12, 2.0**24):
             scores.uniform_(0.5, 2.0, generator=rng).mul_(factor)
+            check(scores)
+        # Straddle both new clipping boundaries by one FP32 ULP. Positive
+        # and negative rows must take exactly the same low-index ties.
+        for bits in (897 << 20, 1150 << 20):
+            boundary = torch.tensor(bits, dtype=torch.int32).view(torch.float32)
+            scores.fill_(boundary)
+            scores[order[:1023]] = torch.nextafter(boundary, torch.tensor(torch.inf))
+            scores[order[-1023:]] = torch.nextafter(boundary, torch.tensor(0.0))
             check(scores)
         scores.zero_()
         scores[1::2] = -0.0

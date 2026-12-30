@@ -24,24 +24,29 @@ FP8 = torch.float8_e4m3fn
 D, INDEX_DIM, PAGE = 512, 128, 32
 
 
-def make_case(api, t):
+def make_case(api, t, batch=1):
+    count = batch * t
+
     def branch(d, sign):
         # Uniform gates and zero APE. Each value vector has constant columns
         # so RMSNorm (eps=0) reduces to the sign of the pooled scalar.
-        x = torch.zeros(t, 4 * d, dtype=BF, device="cuda")
+        x = torch.zeros(count, 4 * d, dtype=BF, device="cuda")
         x[:, :d] = sign
         x[:, d : 2 * d] = (
-            sign * torch.tensor([1, 3, -2, -4][:t], device="cuda")[:, None]
+            sign
+            * torch.tensor([1, 3, -2, -4, 5, 7][:t], device="cuda").repeat(batch)[:, None]
         )
-        ring = torch.full((3, 3, 4 * d), sign * 2, dtype=BF, device="cuda")
+        ring = torch.full(
+            (batch + 2, 3, 4 * d), sign * 2, dtype=BF, device="cuda"
+        )
         return x, ring, torch.zeros(4, d, device="cuda"), torch.ones(d, device="cuda")
 
     x, ring, ape, w = branch(D, 1)
     src, state, pos, iw = branch(INDEX_DIM, -1)
     q = torch.randint(
-        -4, 5, (t, 3, INDEX_DIM), generator=torch.Generator().manual_seed(28)
+        -4, 5, (count, 3, INDEX_DIM), generator=torch.Generator().manual_seed(28)
     ).to("cuda", BF)
-    weights = torch.tensor([0.5, -1.0, 2.0], dtype=BF, device="cuda").repeat(t, 1)
+    weights = torch.tensor([0.5, -1.0, 2.0], dtype=BF, device="cuda").repeat(count, 1)
     query = api.CsaChainQueries(
         q,
         weights,
@@ -55,16 +60,16 @@ def make_case(api, t):
     index = api.CsaChainIndex(
         src, state, pos, iw, 0.0, pages, torch.empty_like(src), query
     )
-    slots = torch.tensor([1], device="cuda")
-    prefix = torch.tensor([3 if t == 1 else 0], device="cuda")
-    loc = torch.arange(t, device="cuda") + 2 * (PAGE - 1)
+    slots = torch.arange(1, batch + 1, device="cuda")
+    prefix = torch.full_like(slots, 3 if t == 1 else 0)
+    loc = torch.arange(count, device="cuda") + 2 * (PAGE - 1)
     args = (x, ring, ape, w, 0.0, slots, prefix, loc)
     opts = dict(
         chain_len=t,
         index=index,
         stash=torch.empty_like(x),
         cache=torch.full((2 * PAGE, D), 7.0, device="cuda", dtype=BF),
-        raw_out=torch.empty(t, 3, D, device="cuda", dtype=BF),
+        raw_out=torch.empty(count, 3, D, device="cuda", dtype=BF),
     )
     if t == 1:
         opts.update(write_ring=True, track_slots=slots + 1, track_mask=slots > 0)
@@ -91,9 +96,9 @@ def quantize(rows, query):
     return (v / scale[..., None]).clamp(-448, 448).to(FP8), scale
 
 
-@pytest.mark.parametrize("t", [1, 4])
-def test_chain_outputs_and_sentinels(api, t):
-    args, opts = make_case(api, t)
+@pytest.mark.parametrize("t,batch", [(1, 1), (4, 1), (6, 1), (6, 11)])
+def test_chain_outputs_and_sentinels(api, t, batch):
+    args, opts = make_case(api, t, batch)
     x, ring = args[:2]
     index = opts["index"]
     q = index.queries
@@ -112,16 +117,19 @@ def test_chain_outputs_and_sentinels(api, t):
 
     raw = torch.zeros(t, 3, D, dtype=BF)
     windows = [[1, 1]] if t == 1 else [[1], [1, 1], [1, 1, -1], [-1, -1]]
+    if t == 6:
+        windows.extend([[-1, -1, 1], [1, 1]])
     for n, window in enumerate(windows):
         raw[n, : len(window)] = torch.tensor(window)[:, None]
-    bytes_equal(opts["raw_out"], raw)
+    bytes_equal(opts["raw_out"], raw.repeat(batch, 1, 1))
 
-    # The T4 chain closes two blocks straddling a page boundary. The two
-    # branches have opposite signs. T1 closes only one, leaving row 0 intact.
-    if t == 4:
+    # Verify crosses a page boundary. With 66 tokens we leave two index
+    # waves unused in the last block. T1 leaves row 0 intact.
+    if t > 1:
         pages[0, :INDEX_DIM] = 0
         pages[0, PAGE * INDEX_DIM :].view(torch.float32)[0] = 1e-4 / 448
-    for row, sign in enumerate(([1] if t == 1 else [1, -1]), PAGE - 1):
+    signs = [1, -1, 1][: (t + 1) // 2] * batch
+    for row, sign in enumerate(signs, PAGE - 1):
         cache[row] = sign
         key, scale = quantize(torch.full((INDEX_DIM,), -sign), False)
         pg, off = divmod(row, PAGE)

@@ -27,6 +27,19 @@ namespace {
 
 using U2 = uint32_t __attribute__((ext_vector_type(2)));
 using U4 = uint32_t __attribute__((ext_vector_type(4)));
+using F2 = float __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ F2 pk_mul(F2 a, F2 b) {
+  F2 c;
+  asm("v_pk_mul_f32 %0, %1, %2" : "=v"(c) : "v"(a), "v"(b));
+  return c;
+}
+
+__device__ __forceinline__ F2 pk_fma(F2 a, F2 b, F2 c) {
+  F2 d;
+  asm("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(d) : "v"(a), "v"(b), "v"(c));
+  return d;
+}
 
 __device__ __forceinline__ float fp(uint16_t v) {
   return __uint_as_float(static_cast<uint32_t>(v) << 16);
@@ -504,8 +517,8 @@ __global__ __launch_bounds__(256) void copy_ssm_slots_inplace_kernel(
   }
 }
 
-// Limit tuning to the device used to validate the 32-token tile.
-bool use_bw1100_tiles() {
+// Enable 128-bit packed prefill tile path on all gfx938 devices (BW1100, BW1300_LC, 64/72-CU).
+bool is_gfx938_prefill_tiles_supported() {
   int device;
   if (hipGetDevice(&device) != hipSuccess)
     return false;
@@ -515,29 +528,34 @@ bool use_bw1100_tiles() {
     hipDeviceProp_t props{};
     if (hipGetDeviceProperties(&props, device) != hipSuccess)
       return false;
-    supported = props.multiProcessorCount == 64 &&
-                std::strcmp(props.name, "BW1100") == 0;
+    supported = std::strncmp(props.gcnArchName, "gfx938", 6) == 0;
     last_device = device;
   }
   return supported;
 }
 
-// GLM-XT KDA, FP32 taps, channel-last input. Keep the existing state kernel.
-// Each sequence owns [floor(start/T)+i, floor(end/T)+i+1), with <=1 empty tile.
-template <int T, int P, int Threads, bool CP>
-__global__ void glm_xt_prefill_tiles(
+// Generalized GLM-XT KDA FP32-tap channel-last 128-bit packed prefill kernel.
+// Supports arbitrary out_tokens, batch sizes, CP power-of-2 rank-major layouts
+// (including padded inputs where out_tokens <= in_rows), and equal-split Q/K/V
+// widths (TP8 C=4608, TP4 C=9216, etc.). Keeps the dedicated state kernel for
+// race-free updates across concurrent T-tiles.
+template <typename IdxT, int T, int P, int Threads, bool CP>
+__global__ __launch_bounds__(Threads) void glm_xt_prefill_tiles(
     const uint32_t *__restrict__ x, const float *__restrict__ w,
     const uint32_t *__restrict__ pool, const int32_t *__restrict__ starts,
-    const int32_t *__restrict__ ids, const bool *__restrict__ prefix,
+    const IdxT *__restrict__ ids, const bool *__restrict__ prefix,
     uint32_t *__restrict__ oq, uint32_t *__restrict__ ok,
-    uint32_t *__restrict__ ov, int n, int batch, int64_t capacity, int stride,
-    int64_t slot_stride, int tap_stride, int shard) {
+    uint32_t *__restrict__ ov, int n, int64_t in_rows, int batch,
+    int64_t capacity, int64_t stride, int64_t slot_stride, int64_t tap_stride,
+    int plane_u2, int cp_size, int cp_shift, int shard, int cp_chunks,
+    int cp_block_shift) {
   using Packed = uint32_t __attribute__((ext_vector_type(P)));
-  const int tile = blockIdx.y;
+  const int tile = static_cast<int>(blockIdx.y);
   int seq = 0;
   if (batch > 1) {
-#pragma unroll
-    for (int bit = 16; bit; bit >>= 1) {
+    int bit = 1;
+    while ((bit << 1) < batch) bit <<= 1;
+    for (; bit; bit >>= 1) {
       const int mid = seq + bit;
       if (mid < batch && starts[mid] / T + mid <= tile)
         seq = mid;
@@ -550,48 +568,65 @@ __global__ void glm_xt_prefill_tiles(
   if (pos < 0 || pos >= end - start)
     return;
   const int row = start + pos;
-  const int c = (blockIdx.x * Threads + threadIdx.x) * P;
-  const int plane = c / 768;
-  auto *dst = (plane == 0 ? oq : plane == 1 ? ok : ov) + row * 768 + (c % 768);
-  auto physical = [=](int r) {
-    if constexpr (!CP)
-      return r;
-    // Eight rank-local shards per chunk, in sequence order within each shard.
-    const int within = r & (8 * shard - 1);
-    return r - within + (within & 7) * shard + (within >> 3);
+  const int c = (static_cast<int>(blockIdx.x) * Threads + threadIdx.x) * P;
+  if (c >= plane_u2 * 3)
+    return;
+  const int plane = c / plane_u2;
+  uint32_t *dst = (plane == 0 ? oq : plane == 1 ? ok : ov) +
+                  static_cast<int64_t>(row) * plane_u2 + (c - plane * plane_u2);
+
+  auto physical = [=](int r) -> int64_t {
+    if constexpr (!CP) {
+      return static_cast<int64_t>(r);
+    }
+    return map_cp_row(static_cast<int64_t>(r), cp_size, cp_shift, shard,
+                      cp_chunks, cp_block_shift);
   };
+
   Packed history[3] = {};
   if (pos != 0) {
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-      int off = physical(row - 3 + j) * stride + c;
-      history[j] = *reinterpret_cast<const Packed *>(x + off);
+      const int64_t pr = physical(row - 3 + j);
+      if (pr >= 0 && pr < in_rows) {
+        history[j] = *reinterpret_cast<const Packed *>(x + pr * stride + c);
+      }
     }
-  } else if (prefix[seq]) {
-    const int64_t slot = ids[seq];
+  } else if (prefix != nullptr && prefix[seq] && pool != nullptr &&
+             ids != nullptr && capacity > 0) {
+    const int64_t slot = load_idx(ids, seq);
     if (slot >= 0 && slot < capacity) {
 #pragma unroll
-      for (int j = 0; j < 3; ++j)
+      for (int j = 0; j < 3; ++j) {
         history[j] = *reinterpret_cast<const Packed *>(
             pool + slot * slot_stride + j * tap_stride + c);
+      }
     }
   }
-  float wt[2 * P][4];
+
+  F2 wpk[P][4];
 #pragma unroll
-  for (int j = 0; j < 2 * P; ++j)
+  for (int p = 0; p < P; ++p) {
 #pragma unroll
-    for (int k = 0; k < 4; ++k)
-      wt[j][k] = w[(2 * c + j) * 4 + k];
+    for (int k = 0; k < 4; ++k) {
+      wpk[p][k] = F2{w[(2 * (c + p)) * 4 + k], w[(2 * (c + p) + 1) * 4 + k]};
+    }
+  }
 
   auto process = [&](auto full) {
-#pragma unroll
     for (int t = 0; t < T; t += 4) {
       Packed in[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         if (full || row + t + i < end) {
-          const int off = physical(row + t + i) * stride + c;
-          in[i] = *reinterpret_cast<const Packed *>(x + off);
+          const int64_t pr = physical(row + t + i);
+          if constexpr (!CP) {
+            in[i] = *reinterpret_cast<const Packed *>(x + pr * stride + c);
+          } else {
+            in[i] = (pr >= 0 && pr < in_rows)
+                        ? *reinterpret_cast<const Packed *>(x + pr * stride + c)
+                        : Packed{};
+          }
         }
       }
 #pragma unroll
@@ -600,21 +635,21 @@ __global__ void glm_xt_prefill_tiles(
           Packed result;
 #pragma unroll
           for (int p = 0; p < P; ++p) {
-            const float *a = wt[2 * p], *b = wt[2 * p + 1];
-            float l = fmaf(a[0], fp_lo(history[0][p]), 0.f);
-            float h = fmaf(b[0], fp_hi(history[0][p]), 0.f);
-            l = fmaf(a[1], fp_lo(history[1][p]), l);
-            h = fmaf(b[1], fp_hi(history[1][p]), h);
-            l = fmaf(a[2], fp_lo(history[2][p]), l);
-            h = fmaf(b[2], fp_hi(history[2][p]), h);
-            l = fmaf(a[3], fp_lo(in[i][p]), l);
-            h = fmaf(b[3], fp_hi(in[i][p]), h);
-            result[p] = pack_u32(fast_silu(l), fast_silu(h));
+            const F2 h0 = F2{fp_lo(history[0][p]), fp_hi(history[0][p])};
+            const F2 h1 = F2{fp_lo(history[1][p]), fp_hi(history[1][p])};
+            const F2 h2 = F2{fp_lo(history[2][p]), fp_hi(history[2][p])};
+            const F2 h3 = F2{fp_lo(in[i][p]), fp_hi(in[i][p])};
+            F2 acc = pk_mul(wpk[p][0], h0);
+            acc = pk_fma(wpk[p][1], h1, acc);
+            acc = pk_fma(wpk[p][2], h2, acc);
+            acc = pk_fma(wpk[p][3], h3, acc);
+            result[p] = pack_u32(fast_silu(acc[0]), fast_silu(acc[1]));
             history[0][p] = history[1][p];
             history[1][p] = history[2][p];
             history[2][p] = in[i][p];
           }
-          *reinterpret_cast<Packed *>(dst + (t + i) * 768) = result;
+          *reinterpret_cast<Packed *>(
+              dst + static_cast<int64_t>(t + i) * plane_u2) = result;
         }
       }
     }
@@ -636,40 +671,58 @@ int launch_impl(const void *x, const void *w, const void *bias, void *conv_pool,
                 int cp_chunks, int cp_block_shift, hipStream_t stream) {
   constexpr int kTTile = 32;
   bool fast = false;
-  if constexpr (WeightF32 && SplitQKV && ApplySilu &&
-                std::is_same_v<IdxT, int32_t>) {
-    if (((uintptr_t(x) | uintptr_t(conv_pool) | uintptr_t(out_q) |
-          uintptr_t(out_k) | uintptr_t(out_v)) &
-         15) == 0 &&
-        !bias && conv_pool && cidx && has_init && pool_num_slots > 0 &&
-        C_u4 == 576 && q_u4 == 192 && k_u4 == 192 && v_u4 == 192 &&
-        w_row_stride == 4 && x_row_u4 == C_u4 && pool_tap_u4 == C_u4 &&
-        num_seqs > 0 && num_seqs <= 32 && out_tokens == in_rows &&
-        (out_tokens == 32768 || out_tokens == 131072 || out_tokens == 262144) &&
-        (cp_size == 1 ||
-         (cp_size == 8 && (cp_chunks == 1 || cp_chunks == 4) &&
-          cp_rows_per_rank > 0 &&
-          (cp_rows_per_rank & (cp_rows_per_rank - 1)) == 0 &&
-          int64_t(cp_rows_per_rank) * 8 * cp_chunks == in_rows)) &&
-        use_bw1100_tiles()) {
-      constexpr int Steps = 32, Pairs = 4, Threads = 64;
-      const dim3 blocks(2304 / (Threads * Pairs),
-                        out_tokens / Steps + num_seqs);
-      auto launch = [&](auto cp) {
-        glm_xt_prefill_tiles<Steps, Pairs, Threads, decltype(cp)::value>
-            <<<blocks, Threads, 0, stream>>>(
-                static_cast<const uint32_t *>(x), static_cast<const float *>(w),
-                static_cast<const uint32_t *>(conv_pool), qsl, cidx, has_init,
-                static_cast<uint32_t *>(out_q), static_cast<uint32_t *>(out_k),
-                static_cast<uint32_t *>(out_v), out_tokens, num_seqs,
-                pool_num_slots, x_row_u4 * 4, pool_slot_u4 * 4, pool_tap_u4 * 4,
-                cp_rows_per_rank);
+  if constexpr (WeightF32 && SplitQKV && ApplySilu) {
+    const int plane_u2 = q_u4 * 4;
+    const uintptr_t ptr_bits =
+        uintptr_t(x) | uintptr_t(out_q) | uintptr_t(out_k) | uintptr_t(out_v) |
+        (conv_pool ? uintptr_t(conv_pool) : 0);
+    if ((ptr_bits & 15) == 0 && !bias && q_u4 > 0 && q_u4 == k_u4 &&
+        k_u4 == v_u4 && C_u4 == 3 * q_u4 && (plane_u2 % 4) == 0 &&
+        w_row_stride == 4 && num_seqs > 0 && out_tokens >= 1024 &&
+        out_tokens <= in_rows &&
+        is_gfx938_prefill_tiles_supported()) {
+      constexpr int Pairs = 4, Threads = 64;
+      const int c_u2 = plane_u2 * 3;
+      const int grid_x = (c_u2 + Threads * Pairs - 1) / (Threads * Pairs);
+      auto launch_t = [&](auto t_tag) {
+        constexpr int Steps = decltype(t_tag)::value;
+        const int64_t grid_y = static_cast<int64_t>(out_tokens / Steps) + num_seqs;
+        if (grid_y > 0 && grid_y <= 65535) {
+          const dim3 blocks(static_cast<unsigned>(grid_x),
+                            static_cast<unsigned>(grid_y));
+          if (cp_size <= 1) {
+            glm_xt_prefill_tiles<IdxT, Steps, Pairs, Threads, false>
+                <<<blocks, Threads, 0, stream>>>(
+                    static_cast<const uint32_t *>(x),
+                    static_cast<const float *>(w),
+                    static_cast<const uint32_t *>(conv_pool), qsl, cidx,
+                    has_init, static_cast<uint32_t *>(out_q),
+                    static_cast<uint32_t *>(out_k),
+                    static_cast<uint32_t *>(out_v), out_tokens, in_rows,
+                    num_seqs, pool_num_slots, x_row_u4 * 4, pool_slot_u4 * 4,
+                    pool_tap_u4 * 4, plane_u2, cp_size, cp_shift,
+                    cp_rows_per_rank, cp_chunks, cp_block_shift);
+          } else {
+            glm_xt_prefill_tiles<IdxT, Steps, Pairs, Threads, true>
+                <<<blocks, Threads, 0, stream>>>(
+                    static_cast<const uint32_t *>(x),
+                    static_cast<const float *>(w),
+                    static_cast<const uint32_t *>(conv_pool), qsl, cidx,
+                    has_init, static_cast<uint32_t *>(out_q),
+                    static_cast<uint32_t *>(out_k),
+                    static_cast<uint32_t *>(out_v), out_tokens, in_rows,
+                    num_seqs, pool_num_slots, x_row_u4 * 4, pool_slot_u4 * 4,
+                    pool_tap_u4 * 4, plane_u2, cp_size, cp_shift,
+                    cp_rows_per_rank, cp_chunks, cp_block_shift);
+          }
+          fast = true;
+        }
       };
-      if (cp_size == 1)
-        launch(std::false_type{});
-      else
-        launch(std::true_type{});
-      fast = true;
+      if (out_tokens >= 131072) {
+        launch_t(std::integral_constant<int, 64>{});
+      } else {
+        launch_t(std::integral_constant<int, 32>{});
+      }
     }
   }
 

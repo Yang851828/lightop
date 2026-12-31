@@ -116,9 +116,87 @@ __device__ __forceinline__ int2 tile(unsigned block) {
 }
 } // namespace cached_tail
 
-template<bool Compact>
-__device__ __forceinline__ int2 reordered_tile() {
-    if constexpr(Compact)return cached_tail::tile(blockIdx.x);
+namespace gen_causal {
+__host__ __device__ inline int64_t visible_width(int64_t rt, int64_t key_tiles,
+                                                 int64_t prefix, int cp_stride) {
+    const int64_t a = prefix + int64_t(63) * cp_stride + 511;
+    const int64_t v = (a + int64_t(64) * cp_stride * rt) / 512;
+    return v < key_tiles ? v : key_tiles;
+}
+
+__host__ __device__ inline int64_t floor_sum_step(int64_t x, int64_t step) {
+    const int64_t p = x / step;
+    const int64_t r = x - p * step;
+    return step * p * (p - 1) / 2 + p * r;
+}
+
+__host__ __device__ inline int64_t blocks_before(int64_t rt, int64_t key_tiles,
+                                                 int64_t prefix, int cp_stride) {
+    if (rt <= 0) return 0;
+    const int64_t a = prefix + int64_t(63) * cp_stride + 511;
+    if (cp_stride <= 4) {
+        const int64_t step = 8 / cp_stride;
+        const int64_t phase = a / (int64_t(64) * cp_stride);
+        const int64_t limit = step * key_tiles > phase ? step * key_tiles - phase : 0;
+        const int64_t g = rt < limit ? rt : limit;
+        return floor_sum_step(phase + g, step) - floor_sum_step(phase, step)
+               + (rt - g) * key_tiles;
+    }
+    const int64_t base_k = a / 512;
+    if (cp_stride == 8) {
+        const int64_t limit = key_tiles > base_k ? key_tiles - base_k : 0;
+        const int64_t g = rt < limit ? rt : limit;
+        return base_k * g + g * (g - 1) / 2 + (rt - g) * key_tiles;
+    }
+    // cp_stride == 16
+    const int64_t limit = key_tiles > base_k ? (key_tiles - base_k + 1) / 2 : 0;
+    const int64_t g = rt < limit ? rt : limit;
+    return base_k * g + g * (g - 1) + (rt - g) * key_tiles;
+}
+
+__device__ __forceinline__ int2 tile(int64_t block, int64_t query_tiles,
+                                     int64_t key_tiles, int64_t prefix,
+                                     int cp_stride) {
+    const int64_t groups = (query_tiles + 3) / 4;
+    int64_t lo = 0, hi = groups;
+    while (lo + 1 < hi) {
+        const int64_t mid = (lo + hi) >> 1;
+        if (blocks_before(mid * 4, key_tiles, prefix, cp_stride) <= block)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    const int64_t group = lo;
+    const int64_t first_row = group * 4;
+    const int64_t height = (first_row + 4 <= query_tiles) ? 4 : (query_tiles - first_row);
+    const int64_t w0 = visible_width(first_row, key_tiles, prefix, cp_stride);
+    int64_t pos = block - blocks_before(first_row, key_tiles, prefix, cp_stride);
+    const int64_t rect = w0 * height;
+    if (pos < rect) {
+        const int64_t col = pos / height;
+        const int64_t r = pos - col * height;
+        const int64_t kt = (group & 1) ? (w0 - 1 - col) : col;
+        return make_int2(int(kt), int(first_row + r));
+    }
+    pos -= rect;
+    for (int64_t r = 1; r < height; ++r) {
+        const int64_t extra = visible_width(first_row + r, key_tiles, prefix, cp_stride) - w0;
+        if (pos < extra) {
+            return make_int2(int(w0 + pos), int(first_row + r));
+        }
+        pos -= extra;
+    }
+    return make_int2(int(w0), int(first_row + height - 1));
+}
+} // namespace gen_causal
+
+template<bool Compact, bool GenCausal = false>
+__device__ __forceinline__ int2 reordered_tile(const MqaFp8Params& p) {
+    if constexpr(Compact) return cached_tail::tile(blockIdx.x);
+    if constexpr(GenCausal) {
+        return gen_causal::tile(int64_t(blockIdx.x), p.m / 64, p.n / 256,
+                                int64_t(p.bounds_reserved), int(p.reserved_header[0]));
+    }
     constexpr unsigned group=4;
     const unsigned flat=blockIdx.y*gridDim.x+blockIdx.x;
     const unsigned base=(flat/(group*gridDim.x))*group;
@@ -132,7 +210,7 @@ __device__ __forceinline__ int2 reordered_tile() {
 }
 template <bool is_even_m, bool is_even_n, int AlignN = 4, bool HasBounds = false,
           bool CleanLogits = false, bool UnitScale = false, bool Fast = false, bool Compact = false,
-          bool FinalRows = false, bool Packed = false>
+          bool FinalRows = false, bool Packed = false, bool GenCausal = false>
 __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
     static_assert(!FinalRows || (Compact && !UnitScale && !CleanLogits));
     constexpr int64_t HeadDim = 128;
@@ -149,7 +227,9 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
     const int lane = threadIdx.x & 63;
 
-    const int64_t m0 = (FinalRows ? int64_t(cached_tail::query_tiles) : int64_t(reordered_tile<Compact>().y)) * 64;
+    const int2 tile_xy = FinalRows ? make_int2(int(blockIdx.x - cached_tail::total), int(cached_tail::query_tiles))
+                                   : reordered_tile<Compact, GenCausal>(p);
+    const int64_t m0 = int64_t(tile_xy.y) * 64;
     const int64_t b = blockIdx.z;
     p.q += b * p.m * 8192;
     p.kv += b * p.n * 128;
@@ -160,7 +240,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
     // With 32 query rows, all four waves cover different key columns.
     const int row_wave = FinalRows ? 0 : wave % 2;
     const int col_wave = FinalRows ? wave : wave / 2;
-    const int64_t n0 = (FinalRows ? int64_t(blockIdx.x - cached_tail::total) : int64_t(reordered_tile<Compact>().x)) * 256;
+    const int64_t n0 = int64_t(tile_xy.x) * 256;
 
     constexpr int heads = 64;                   // Host validates H=1..128.
     const int64_t q_row_stride = heads * HeadDim; // Host validates contiguous Q/KV.
@@ -170,7 +250,8 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
     if constexpr (!is_even_n)
         valid_n = tail_rows<256>(p.n - n0);
 
-    if (!Compact && n0 >= (int64_t(p.bounds_reserved) + m0 + 64) / 2) return;
+    const int64_t cp_stride = p.reserved_header[0] ? int64_t(p.reserved_header[0]) : 1;
+    if (!Compact && !GenCausal && n0 >= (int64_t(p.bounds_reserved) + (m0 + 63) * cp_stride + 1) / 2) return;
     bool tile_full = false;
     if constexpr (HasBounds) {
         const TileWindow tile = classify_window<is_even_m, CleanLogits && MQA_WINDOW_FULL_BYPASS>(
@@ -301,7 +382,7 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
         // per-row weights into VGPRs. The current head uses current_weight.
         // the VM drain below completes pending_weight before it is rotated.
         const int next_head = (head + 1) & (heads - 1);
-        const bool needs_next = !Compact || head + 1 < heads;
+        const bool needs_next = head + 1 < heads;
         if (needs_next) {
             load_query(next_head,stage^1,relative);
             pending_weight = load_weight(next_head);
@@ -407,15 +488,10 @@ __device__ __forceinline__ void mqa_fp8_body(MqaFp8Params p, uint8_t* shared) {
         compute_head(base+6,0,std::integral_constant<int,7>{});
         compute_head(base+7,1,std::integral_constant<int,0>{});
     };
-    if constexpr (Compact) {
-        // A separate final group makes the last head's prefetch and wait disappear.
-        for (int base = 0; base < heads - 8; base += 8)
-            compute_eight_heads(base);
-        compute_eight_heads(heads - 8);
-    } else {
-        for (int base = 0; base < heads; base += 8)
-            compute_eight_heads(base);
-    }
+    // Separate the final 8-head group on all paths so head 63 skips wasted prefetch + barrier.
+    for (int base = 0; base < heads - 8; base += 8)
+        compute_eight_heads(base);
+    compute_eight_heads(heads - 8);
     __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
     barrier();
 
@@ -572,29 +648,33 @@ __global__ void xt_prepare_head_weights(const float *weights, float *out, int m,
     if (threadIdx.x == 0)
         out[(first_row + 63) * (n + 512) + n + 511] = float(extreme);
 }
-template<bool Compact, bool FinalRows = false, bool Packed = false>
+template<bool Compact, bool FinalRows = false, bool Packed = false, bool GenCausal = false>
 __device__ __forceinline__ void compute_tile(MqaFp8Params p,uint8_t* tile) {
-
     if constexpr (Compact) {
         p.m = cached_tail::rows;
         p.n = cached_tail::columns;
         p.out_stride_m = cached_tail::columns + 512;
     }
-    int64_t row=int64_t(blockIdx.z)*p.m+(FinalRows ? int64_t(cached_tail::query_tiles) : int64_t(reordered_tile<Compact>().y))*64;
-    if(p.out[(row+63)*p.out_stride_m+p.n+511]!=0.f)
-        mqa_fp8_body<true,true,4,false,false,false,false,Compact,FinalRows,Packed>(p,tile);
+    const int64_t row_tile = FinalRows ? int64_t(cached_tail::query_tiles)
+                                       : int64_t(reordered_tile<Compact, GenCausal>(p).y);
+    const int64_t row = int64_t(blockIdx.z) * p.m + row_tile * 64;
+    if (p.out[(row + 63) * p.out_stride_m + p.n + 511] != 0.f)
+        mqa_fp8_body<true,true,4,false,false,false,false,Compact,FinalRows,Packed,GenCausal>(p,tile);
     else
-        mqa_fp8_body<true,true,4,false,false,false,true,Compact,FinalRows,Packed>(p,tile);
-
+        mqa_fp8_body<true,true,4,false,false,false,true,Compact,FinalRows,Packed,GenCausal>(p,tile);
 }
 template<int PackedColumns>
 __global__ __launch_bounds__(256) void xt_mqa(MqaFp8Params p){
     __shared__ __align__(256) uint8_t tile[16384];
-    if constexpr (PackedColumns != 0) {
+    if constexpr (PackedColumns > 1) {
         p.n = PackedColumns;
         p.out_stride_m = PackedColumns + 512;
     }
-    compute_tile<false, false, PackedColumns != 0>(p,tile);
+    compute_tile<false, false, PackedColumns != 0, false>(p,tile);
+}
+__global__ __launch_bounds__(256) void xt_mqa_causal_gen_packed(MqaFp8Params p){
+    __shared__ __align__(256) uint8_t tile[16384];
+    compute_tile<false, false, true, true>(p, tile);
 }
 __global__ __launch_bounds__(256) void xt_mqa_causal(MqaFp8Params p){
     __shared__ __align__(256) uint8_t tile[16384];
@@ -605,20 +685,30 @@ __global__ __launch_bounds__(256) void xt_mqa_causal(MqaFp8Params p){
 }
 template<int PackedColumns>
 int run_xt_score(const uint8_t *q, const uint8_t *k, const float *w, const float *scale,
-                      float *out, int padded_m, int n, int prefix, int batch, hipStream_t stream) {
-    if constexpr (PackedColumns != 0) {
+                      float *out, int padded_m, int n, int prefix, int batch, int cp_stride, hipStream_t stream) {
+    if constexpr (PackedColumns > 1) {
         if (n != PackedColumns) return hipErrorInvalidValue;
     }
     if (padded_m % 64 || n % 256 || n <= 0 || padded_m <= 0 || batch <= 0) return -1;
     MqaFp8Params p{};
+    p.reserved_header[0] = uint32_t(cp_stride);
     p.q=q; p.kv=k; p.weights=w; p.kv_scale=scale; p.out=out;
     p.m=padded_m; p.n=n; p.d=128; p.h=64; p.weights_stride_m=64; p.out_stride_m=n+512;
     p.bounds_reserved=prefix;
     if constexpr (PackedColumns == 0) {
-        // The compact causal kernel reads scalar weights and writes four floats at a time.
-        if (n == cached_tail::columns && padded_m == cached_tail::rows &&
+        if (cp_stride == 1 && n == cached_tail::columns && padded_m == cached_tail::rows &&
             prefix == cached_tail::prefix && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
             xt_mqa_causal<<<dim3(cached_tail::total + cached_tail::key_tiles, 1, batch),256,0,stream>>>(p);
+            return int(hipGetLastError());
+        }
+    }
+    if constexpr (PackedColumns == 1) {
+        const int64_t q_tiles = padded_m / 64;
+        const int64_t k_tiles = n / 256;
+        const int64_t total_active = gen_causal::blocks_before(q_tiles, k_tiles, prefix, cp_stride);
+        if (total_active == 0) return 0;
+        if (total_active < q_tiles * k_tiles && total_active <= 0x7fffffffLL) {
+            xt_mqa_causal_gen_packed<<<dim3(unsigned(total_active), 1, batch), 256, 0, stream>>>(p);
             return int(hipGetLastError());
         }
     }
@@ -634,10 +724,10 @@ int run_xt_guard(const uint8_t*q,const uint8_t*k,const float*w,const float*scale
 }
 template<int PackedColumns>
 int run_xt(const uint8_t*q,const uint8_t*k,const float*w,const float*scale,float*out,
-                      int m,int n,int prefix,int batch,hipStream_t stream) {
+                      int m,int n,int prefix,int batch,int cp_stride,hipStream_t stream) {
     int status=run_xt_guard<PackedColumns != 0>(q,k,w,scale,out,m,n,prefix,batch,stream);
     if(status)return status;
-    return run_xt_score<PackedColumns>(q,k,w,scale,out,m,n,prefix,batch,stream);
+    return run_xt_score<PackedColumns>(q,k,w,scale,out,m,n,prefix,batch,cp_stride,stream);
 }
 
 }
@@ -646,7 +736,7 @@ int run_xt(const uint8_t*q,const uint8_t*k,const float*w,const float*scale,float
 
 namespace lightop::glm_xt_mqa {
 at::Tensor logits(const at::Tensor& q,const at::Tensor& keys,
- const at::Tensor& weights,const at::Tensor& scale,int64_t prefix,int64_t tail) {
+ const at::Tensor& weights,const at::Tensor& scale,int64_t prefix,int64_t tail,int64_t cp_stride) {
  TORCH_CHECK(q.is_cuda() && q.dim()==4 && q.scalar_type()==at::kFloat8_e4m3fn,
    "MQA native Q must be HIP E4M3FN [B,M,64,128]");
  const c10::cuda::CUDAGuard guard(q.device());
@@ -656,7 +746,9 @@ at::Tensor logits(const at::Tensor& q,const at::Tensor& keys,
  auto b=q.size(0),m=q.size(1),n=keys.dim()==3?keys.size(1):0;
  TORCH_CHECK(b>0 && b<=8 && m>0 && m%64==0 && n>0 && n%256==0 &&
    q.size(2)==64 && q.size(3)==128 && prefix>=0 && prefix<=INT_MAX &&
-   tail>0 && tail<=m && b*m*(n+512)<=INT_MAX,"unsupported native MQA geometry");
+   tail>0 && tail<=m && b*m*(n+512)<=INT_MAX &&
+   (cp_stride==1 || cp_stride==2 || cp_stride==4 || cp_stride==8 || cp_stride==16),
+   "unsupported native MQA geometry");
  auto check=[&](const at::Tensor& t,at::ScalarType dtype,at::IntArrayRef shape) {
    TORCH_CHECK(t.device()==q.device() && t.scalar_type()==dtype && t.sizes()==shape &&
      t.is_contiguous() && reinterpret_cast<uintptr_t>(t.data_ptr())%32==0,"incompatible native MQA tensor metadata");
@@ -664,20 +756,21 @@ at::Tensor logits(const at::Tensor& q,const at::Tensor& keys,
  };
  check(q,at::kFloat8_e4m3fn,{b,m,64,128});check(keys,at::kFloat8_e4m3fn,{b,n,128});
  check(weights,at::kFloat,{b,m,64});check(scale,at::kFloat,{b,n});
- TORCH_CHECK(!(m==6592 && n==65536 && prefix==124518 && tail>6554),"compact MQA defines only the 6554 logical tail rows");
+ TORCH_CHECK(!(cp_stride==1 && m==6592 && n==65536 && prefix==124518 && tail>6554),
+   "compact MQA defines only the 6554 logical tail rows");
  auto out=at::empty({b,m,n+512},weights.options());
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__)
- // The public scorer also supports causal, compact-tail and smaller cases.
- // Keep those on their original layout and pair preparation with its reader.
  using namespace lightop::glm_xt_mqa_detail;
- auto run = run_xt<0>;
- if (properties.multiProcessorCount == 64 && m >= 128 && prefix >= 2 * n) {
+ auto run = run_xt<1>;  // Default: generalized Packed=true (128-bit weight load + compact causal scheduler)
+ if (cp_stride == 1 && m == cached_tail::rows && n == cached_tail::columns && prefix == cached_tail::prefix) {
+     run = run_xt<0>;  // Keep specialized 26-row cached_tail compact kernel
+ } else if (cp_stride == 1 && properties.multiProcessorCount == 64 && m >= 128 && prefix >= 2 * n) {
      if (n == FullColumns) run = run_xt<FullColumns>;
-     if (n == TrimmedColumns) run = run_xt<TrimmedColumns>;
+     else if (n == TrimmedColumns) run = run_xt<TrimmedColumns>;
  }
  int rc=run(reinterpret_cast<const uint8_t*>(q.data_ptr()),
    reinterpret_cast<const uint8_t*>(keys.data_ptr()),weights.data_ptr<float>(),scale.data_ptr<float>(),
-   out.data_ptr<float>(),m,n,prefix,b,at::cuda::getCurrentCUDAStream());
+   out.data_ptr<float>(),m,n,prefix,b,int(cp_stride),at::cuda::getCurrentCUDAStream());
  TORCH_CHECK(rc==hipSuccess,"MQA HIP launch failed: ",hipGetErrorString(static_cast<hipError_t>(rc)));
 #endif
  return out.slice(1,0,tail).slice(2,0,n);

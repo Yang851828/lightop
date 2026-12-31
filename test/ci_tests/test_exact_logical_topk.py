@@ -249,3 +249,89 @@ def test_exact_logical_topk_unique_early_exit_and_pad_boundaries() -> None:
     torch.cuda.synchronize()
     ref_pad = _ref_exact_logical_topk(pad_logits[:, 1:2501], pad_ends, k_pad)
     _assert_set_exact(got_pad, ref_pad, pad_ends, 2500)
+
+
+def test_exact_logical_topk_diff_overflow_ties_and_repeat_stability() -> None:
+    """Regression for cross-wave sync in diff-bucket overflow, tie ID cut, and graph replay."""
+    _require_gfx938()
+    prepare_exact_logical_topk()
+
+    # 1. Positive differential 16-bit bucket overflow (pivot=1.0, candidates at 8.0/16.0/32.0
+    #    give diff bucket >= 384 -> clamped to 255 -> overflow branch in finish_cached_common).
+    rows, width, k = 24, 131072, 1024
+    ov_logits = torch.full((rows, width), 1.0, device="cuda", dtype=torch.float32)
+    # Rows 0..7: exact review repro (first 1024 elems = 8.0, rest = 1.0)
+    ov_logits[0:8, :1024] = 8.0
+    # Rows 8..15: 1536 elems = 8.0 across low & high IDs -> overflow + tie-break inside finish_cached
+    ov_logits[8:16, :768] = 8.0
+    ov_logits[8:16, 65000:65768] = 8.0
+    # Rows 16..23: mixed overflow values (32.0 / 16.0 / 8.0) -> overflow + full 32-bit radix pass
+    ov_logits[16:24, :512] = 32.0
+    ov_logits[16:24, 10000:10512] = 16.0
+    ov_logits[16:24, 70000:70512] = 8.0
+    ov_ends = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    ov_ref = _ref_exact_logical_topk(ov_logits, ov_ends, k)
+
+    # Repeat execution to catch any cross-wave scheduling nondeterminism
+    ov_out = torch.empty((rows, k), device="cuda", dtype=torch.int32)
+    for _ in range(16):
+        ov_out.fill_(-2)
+        exact_logical_topk(ov_logits, ov_ends, k, out=ov_out)
+        torch.cuda.synchronize()
+        _assert_set_exact(ov_out, ov_ref, ov_ends, width)
+
+    # CUDA Graph replay on the overflow inputs
+    g_ov = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_ov):
+        exact_logical_topk(ov_logits, ov_ends, k, out=ov_out)
+    for _ in range(8):
+        ov_out.fill_(-2)
+        g_ov.replay()
+        torch.cuda.synchronize()
+        _assert_set_exact(ov_out, ov_ref, ov_ends, width)
+
+    # 2. All-tie and boundary-tie inputs across every row_len ID radix boundary:
+    #    <=256, <=65536 (2048 & 65536), <=131072 (65537 & 131072), >131072 (131073).
+    for w, kw in (
+        (256, 128),
+        (2048, 1024),
+        (65536, 1024),
+        (65537, 1024),
+        (131072, 1024),
+        (131073, 1024),
+    ):
+        tie_logits = torch.full((5, w), 1.0, device="cuda", dtype=torch.float32)
+        # Row 0: all equal 1.0 -> must strictly select 0..kw-1
+        # Row 1: gt = kw + 64 (inside finish_cached_common) with diff-overflow + ties near tail
+        tie_logits[1, : kw - 32] = 20.0
+        tie_logits[1, w - 96 : w] = 10.0
+        # Row 2: ties straddling 65536 boundary (when w > 65536), total_lo >= rank
+        tie_logits[2, : kw - 32] = 20.0
+        mid = min(65536, w)
+        tie_logits[2, max(kw - 32, mid - 64) : min(w, mid + 32)] = 10.0
+        # Row 3: all ties at >= 65536 (when w > 65536) to exercise total_lo < rank
+        tie_logits[3, : kw - 32] = 20.0
+        hi_start = max(kw - 32, w - 128)
+        tie_logits[3, hi_start:w] = 10.0
+        # Row 4: non-overflow differential path (1.25 / 1.0625 over 1.0) + boundary tie
+        tie_logits[4, : kw - 32] = 1.25
+        tie_logits[4, w - 96 : w] = 1.0625
+
+        tie_ends = torch.full((5,), w, device="cuda", dtype=torch.int32)
+        tie_ref = _ref_exact_logical_topk(tie_logits, tie_ends, kw)
+        tie_out = torch.empty((5, kw), device="cuda", dtype=torch.int32)
+        for _ in range(8):
+            tie_out.fill_(-2)
+            exact_logical_topk(tie_logits, tie_ends, kw, out=tie_out)
+            torch.cuda.synchronize()
+            _assert_set_exact(tie_out, tie_ref, tie_ends, w)
+
+        if w in (2048, 131073):
+            g_tie = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_tie):
+                exact_logical_topk(tie_logits, tie_ends, kw, out=tie_out)
+            for _ in range(8):
+                tie_out.fill_(-2)
+                g_tie.replay()
+                torch.cuda.synchronize()
+                _assert_set_exact(tie_out, tie_ref, tie_ends, w)

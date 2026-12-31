@@ -389,6 +389,7 @@ __device__ __forceinline__ void finish_cached_common(
     }
     choose_digit_256_autoclear(s, 16);
     const bool overflow = (s.cut == (255u << 16));
+    __syncthreads();
     if (!overflow) {
       if (!tid) s.cut += floor;
       __syncthreads();
@@ -480,8 +481,8 @@ __device__ __forceinline__ void finish_cached_common(
       lo_cnt += __shfl_xor(lo_cnt, 1, 64);
       if (lane == 0 && lo_cnt > 0) atomicAdd(&s.count, lo_cnt);
       __syncthreads();
-      const int total_lo = s.count;
       if (!tid) {
+        const int total_lo = s.count;
         s.count = 0;
         if (total_lo >= s.rank) {
           s.cut = 0xffff0000u;
@@ -502,6 +503,7 @@ __device__ __forceinline__ void finish_cached_common(
     }
 
     if (row_len <= 65536 || row_len > 131072) {
+      __syncthreads();
       if (!tid) s.cut = init_cut;
       __syncthreads();
     }
@@ -1002,6 +1004,7 @@ __global__ __launch_bounds__(kFbThreads, 2) void exact_logical_topk_fallback_ker
   }
 
   if (stage_ready) {
+    __syncthreads();
     if (!tid) {
       s.count = 0;
       s.gt_count = 0;
@@ -1068,12 +1071,12 @@ __global__ __launch_bounds__(kFbThreads, 2) void exact_logical_topk_fallback_ker
         }
       }
     } else {
-      for (int i = tid; i < n; i += kFbThreads) {
+      for (int64_t i = tid; i < n; i += kFbThreads) {
         const U32 v = ordered(p[i]);
         const U32 hi = v >> sel_shift;
         if (hi > sel_hi) {
           const int slot = atomicAdd(&s.count, 1);
-          out[slot] = i;
+          out[slot] = static_cast<int>(i);
         } else if (hi == sel_hi) {
           const int slot = atomicAdd(&s.gt_count, 1);
           if (slot < kFbCap) {
@@ -1131,10 +1134,10 @@ __global__ __launch_bounds__(kFbThreads, 2) void exact_logical_topk_fallback_ker
       }
     }
   } else {
-    for (int i = tid; i < n; i += kFbThreads) {
+    for (int64_t i = tid; i < n; i += kFbThreads) {
       if (ordered(p[i]) > boundary) {
         const int slot = atomicAdd(&s.count, 1);
-        out[slot] = i;
+        out[slot] = static_cast<int>(i);
       }
     }
   }

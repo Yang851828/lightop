@@ -123,6 +123,19 @@ def masked_tokens(
     tl.store(out + i, ids, i < N)
 
 
+def _overlaps_token_inputs(tokens, lengths, out):
+    # Row slices may have padding. Include the last row even when its
+    # address lies beyond the logical byte count of the input.
+    start = out.data_ptr()
+    end = start + out.nbytes
+    ids = tokens.data_ptr()
+    span = (tokens.size(0) - 1) * tokens.stride(0) + tokens.size(1)
+    lens = lengths.data_ptr()
+    return (ids < end and start < ids + span * tokens.element_size()) or (
+        lens < end and start < lens + lengths.nbytes
+    )
+
+
 def write_tokens(tokens, lengths, out):
     if (
         tokens.ndim != 2
@@ -139,6 +152,7 @@ def write_tokens(tokens, lengths, out):
         or tokens.is_neg()
         or lengths.is_neg()
         or out.is_neg()
+        or _overlaps_token_inputs(tokens, lengths, out)
     ):
         out.copy_(tokens.masked_fill(lengths[:, None] == 0, 0))
         return

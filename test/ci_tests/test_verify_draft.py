@@ -88,6 +88,31 @@ def test_gather_and_stage():
     assert torch.all(prob == 1)
 
 
+@pytest.mark.parametrize("alias", ["tokens", "padded_tokens", "lengths"])
+def test_write_tokens_overlapping_output(alias, monkeypatch):
+    from lightop.verify import draft_replay
+
+    rows, width = 1024, 7
+    size = rows * width
+    stride = 2 * width if alias == "padded_tokens" else width
+    buf = torch.arange(3 * size, device="cuda", dtype=torch.long)
+    tokens = buf.as_strided((rows, width), (stride, 1))
+    if alias == "lengths":
+        out = buf[size : 2 * size].view_as(tokens)
+        lengths = out.view(torch.int32).flatten()[:rows]
+    else:
+        # Start inside the last rows, beyond tokens.nbytes for padded rows.
+        offset = (rows - 128) * stride
+        out = buf[offset : offset + size].view_as(tokens)
+        lengths = torch.ones(rows, device="cuda", dtype=torch.int32)
+    lengths[::3] = 0
+    expected = tokens.masked_fill(lengths[:, None] == 0, 0)
+    # A racing kernel can return the right result by chance.
+    monkeypatch.setattr(draft_replay, "masked_tokens", None)
+    draft_replay.write_tokens(tokens, lengths, out)
+    assert torch.equal(out, expected)
+
+
 def test_copy_fields():
     from lightop.verify.draft_replay import extend_inputs
 

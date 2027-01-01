@@ -6,16 +6,15 @@ from pathlib import Path
 from ._jit import SRC, library
 
 
-def ipc_library(source, *, finish=False):
+def ipc_library(source, *, finish=False, headers=(), flags=()):
     from aiter.jit.core import AITER_CSRC_DIR, CK_DIR
 
     header = Path(AITER_CSRC_DIR) / "include/custom_all_reduce.cuh"
-    headers = (SRC / "ihc_math.cuh", header)
-    flags = ()
+    headers = (SRC / "ihc_math.cuh", header, *headers)
     if finish:
         if source != "ipc_post.hip":
             raise ValueError("The local finish requires the IPC post kernel")
-        flags = ("-DLIGHTOP_IPC_POST_FINISH",)
+        flags = (*flags, "-DLIGHTOP_IPC_POST_FINISH")
         headers += (SRC / "ipc_post_finish.cuh",)
     return library(
         SRC / source,

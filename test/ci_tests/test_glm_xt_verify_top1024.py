@@ -244,6 +244,17 @@ class TestVerifyLongCandidates(unittest.TestCase):
         # All higher scores must count against the capacity too. Exercise
         # exact fit, one over and a full winning bucket with no radix pass.
         scores = torch.empty(pages * 32)
+        # The two rows share a histogram but have opposite signs and
+        # different live tails. Test both sparse zero ties and fallback.
+        for step in (1, 4096):
+            scores.zero_()
+            scores[1::2] = -0.0
+            scores[lens[0] - 97 : lens[0]] = 1
+            scores[lens[0] - 51 : lens[0] : 2] = -1
+            scores[: 30 * step : step] = 2
+            scores[lens[0] :] = 4
+            check(scores)
+
         for size in (1024, 5119, 5120, 5121, 18000):
             scores.fill_(1)
             scores[order[:size]] = 2

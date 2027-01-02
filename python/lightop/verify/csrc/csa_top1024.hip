@@ -946,6 +946,66 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
     return;
   }
 
+  // At the zero cutoff all positive scores win, then the lowest zero
+  // indices fill the quota. The bound guarantees enough ties in tile 0.
+  if (cut == 512 && limit <= 64 && limit > 1 &&
+      unsigned(n) - sm.population <= tile - kK) {
+    constexpr unsigned chunk = 16;
+    if (t < kWave) {
+      const unsigned zeros = t < limit
+          ? (pair[t * width + (512 - Hist::first)] >> shift) & 0xffffu : 0u;
+      const bool mixed = t < limit && zeros != min(tile, unsigned(n) - t * tile);
+      const auto live = __ballot(mixed);
+      if (t == 0) {
+        sm.size = __popcll(live | 1ull);
+        sm.hist()[kWave] = unsigned(live & 1ull);
+      }
+      if (mixed || !t)
+        sm.hist()[__popcll((live | 1ull) & ((1ull << t) - 1))] = t * tile;
+    }
+    __syncthreads();
+    if (sm.size * tile <= kBins * chunk) {
+      const unsigned segment = t * chunk / tile;
+      const unsigned begin = segment < sm.size ? sm.hist()[segment] + t * chunk % tile : unsigned(n);
+      unsigned high = 0, zero = 0;
+#pragma unroll
+      for (unsigned j = 0; j < chunk; j += 4) {
+        const unsigned col = begin + j;
+        if (col < unsigned(n)) {
+          F4 v = (!segment && !sm.hist()[kWave]) ? F4{} : *reinterpret_cast<const F4 *>(row + col);
+#pragma unroll
+          for (unsigned i = 0; i < 4; ++i) {
+            const unsigned x = key(v[i]);
+            if (col + i < unsigned(n) && x > 0x80000000u) high |= 1u << (j + i);
+            if (col + i < unsigned(n) && x == 0x80000000u) zero |= 1u << (j + i);
+          }
+        }
+      }
+      const unsigned before = prefix(sm, __popc(high) | (__popc(zero) << 16));
+      const unsigned prior = before >> 16;
+      const unsigned need = sm.need;
+      unsigned pos = (before & 65535) + min(prior, need);
+      auto *dest = Staged ? reinterpret_cast<int32_t *>(sm.storage) : out;
+      __syncthreads();
+      unsigned left = need - min(prior, need);
+      while (zero && left) {
+        high |= zero & -zero;
+        zero &= zero - 1;
+        --left;
+      }
+      while (high) {
+        dest[pos++] = begin + __ffs(high) - 1;
+        high &= high - 1;
+      }
+      if constexpr (Staged) {
+        __syncthreads();
+        out[t] = dest[t];
+      }
+      return;
+    }
+    __syncthreads();
+  }
+
   // Keep all keys in and above the cutoff bucket. If they do not fit,
   // narrow the interval by one radix digit and try again. Each retained
   // column carries its original index, so insertion order is immaterial.

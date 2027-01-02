@@ -241,9 +241,31 @@ class TestVerifyLongCandidates(unittest.TestCase):
                 ref = torch.argsort(scores[:n], descending=row == 0, stable=True)
                 self.assertTrue(torch.equal(ids[row].cpu(), ref[:1024].sort().values))
 
+        scores = torch.empty(pages * 32)
+        # Two rows keep the 2048-column tile. Exercise mixed and all-zero
+        # first tiles at limit=64, then the capacity and tile-count fallbacks.
+        cu = torch.cuda.get_device_properties(device).multi_processor_count
+        self.assertEqual(_score_span(2, width, cu), 2048)
+        original_lens = lens
+        for lens, start, step in (
+            ((131072, 131071), 0, 1),
+            ((131072, 131071), 2048, 1),
+            ((131072, 131071), 0, 4096),
+            ((131073, 131072), 0, 1),
+        ):
+            counts.copy_(torch.tensor(lens, dtype=torch.int32))
+            scores.zero_()
+            scores[1::2] = -0.0
+            scores[lens[0] - 97 : lens[0]] = 1
+            scores[lens[0] - 51 : lens[0] : 2] = -1
+            scores[start : start + 30 * step : step] = 2
+            scores[lens[0] :] = 4
+            check(scores)
+
         # All higher scores must count against the capacity too. Exercise
         # exact fit, one over and a full winning bucket with no radix pass.
-        scores = torch.empty(pages * 32)
+        lens = original_lens
+        counts.copy_(torch.tensor(lens, dtype=torch.int32))
         for size in (1024, 5119, 5120, 5121, 18000):
             scores.fill_(1)
             scores[order[:size]] = 2
